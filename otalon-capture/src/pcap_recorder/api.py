@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import (
+    IO,
     Annotated,
     Callable,
     Dict,
@@ -26,9 +27,10 @@ from typing import (
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi import Path as PathParam
 from fastapi import Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from loguru import logger
 from pydantic import BaseModel, model_validator
+from starlette.background import BackgroundTask
 from starlette.status import HTTP_404_NOT_FOUND
 
 from capture_runtime import CaptureBackend, CaptureIntent, CaptureSnapshot, ReasonCode, SourceState
@@ -222,6 +224,29 @@ class PcapService:
             return self._api_config.subprocess_timeout_s
         return DEFAULT_SUBPROCESS_TIMEOUT_S
 
+    def is_chunk_finalized(self, chunk_id: str) -> bool:
+        checker = getattr(self._ringbuffer, "is_chunk_finalized", None)
+        if checker is not None and hasattr(self._ringbuffer, "_lock"):
+            return bool(checker(chunk_id))
+        getter = getattr(self._index, "get", None)
+        meta = (
+            getter(chunk_id)
+            if getter is not None
+            else next((item for item in self._index.list_all() if item.filename == chunk_id), None)
+        )
+        return meta is not None and meta.finalized
+
+    def open_chunk_file(self, chunk: PcapChunkMeta) -> Optional[IO[bytes]]:
+        opener = getattr(self._ringbuffer, "open_finalized_chunk", None)
+        if opener is not None and hasattr(self._ringbuffer, "_lock"):
+            return opener(chunk.filename)
+        if not self.is_chunk_finalized(chunk.filename):
+            return None
+        try:
+            return chunk.path.open("rb")
+        except OSError:
+            return None
+
     def flag_anomaly(
         self,
         time_start: datetime,
@@ -230,10 +255,15 @@ class PcapService:
     ) -> List[str]:
         """Flag chunks overlapping a time range as anomalies."""
 
+        range_flagger = getattr(self._ringbuffer, "flag_range", None)
+        if range_flagger is not None and hasattr(self._ringbuffer, "_lock"):
+            chunk_ids = range_flagger(time_start, time_end, labels)
+            logger.info("Flagged {count} chunk(s) as anomaly.", count=len(chunk_ids))
+            return chunk_ids
         chunks = self._index.find_by_timerange(time_start, time_end)
         chunk_ids = [chunk.filename for chunk in chunks]
-        self._ringbuffer.archive_chunks(chunk_ids)
         self._index.mark_anomaly(chunk_ids, labels)
+        self._ringbuffer.archive_chunks(chunk_ids)
         logger.info("Flagged {count} chunk(s) as anomaly.", count=len(chunk_ids))
         return chunk_ids
 
@@ -499,6 +529,35 @@ def _render_chunk_json(chunk: PcapChunkMeta) -> ChunkResponse:
     )
 
 
+def _render_open_pcap(handle: IO[bytes]) -> StreamingResponse:
+    """Stream the already-open descriptor and close it on completion/cancel."""
+
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except OSError:
+        handle.close()
+        raise
+
+    def stream():
+        remaining = size
+        try:
+            while remaining:
+                data = handle.read(min(64 * 1024, remaining))
+                if not data:
+                    raise OSError("Finalized PCAP changed during download")
+                remaining -= len(data)
+                yield data
+        finally:
+            handle.close()
+
+    return StreamingResponse(
+        stream(),
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(size)},
+        background=BackgroundTask(handle.close),
+    )
+
+
 def create_app(service: PcapService, status_provider: Optional[CaptureStatusProvider] = None) -> FastAPI:
     """Build and return the FastAPI application wired to *service*.
 
@@ -599,7 +658,7 @@ def create_app(service: PcapService, status_provider: Optional[CaptureStatusProv
         ] = "json",
         svc: PcapService = Depends(get_service),
         _auth: None = Depends(require_operator_api_key),
-    ) -> List[ChunkResponse] | FileResponse | PlainTextResponse:
+    ) -> List[ChunkResponse] | FileResponse | StreamingResponse | PlainTextResponse:
         if start_ts > end_ts:
             raise HTTPException(status_code=400, detail="start_ts must not be after end_ts")
         chunks = svc.get_chunks_by_time(start_ts, end_ts)
@@ -618,7 +677,12 @@ def create_app(service: PcapService, status_provider: Optional[CaptureStatusProv
         if not chunks:
             raise HTTPException(status_code=HTTP_404_NOT_FOUND, detail="No chunks found")
         if format == "pcap":
-            return FileResponse(path=chunks[0].path)
+            if any(not svc.is_chunk_finalized(chunk.filename) for chunk in chunks):
+                raise HTTPException(status_code=409, detail="Chunk is still being written")
+            handle = svc.open_chunk_file(chunks[0])
+            if handle is None:
+                raise HTTPException(status_code=409, detail="Chunk is still being written")
+            return _render_open_pcap(handle)
         if format == "text":
             return _render_chunk_text(chunks[0], svc)
         return _render_chunk_detail(chunks[0], svc)
@@ -651,7 +715,7 @@ def create_app(service: PcapService, status_provider: Optional[CaptureStatusProv
         ] = None,
         svc: PcapService = Depends(get_service),
         _auth: None = Depends(require_operator_api_key),
-    ) -> ChunkResponse | FileResponse | PlainTextResponse:
+    ) -> ChunkResponse | FileResponse | StreamingResponse | PlainTextResponse:
         # The identifier is constrained to the recorder's own filename shape
         # by the route signature (audit V2), so a malformed value is a 422
         # and never becomes an index lookup or a filesystem path.
@@ -672,6 +736,9 @@ def create_app(service: PcapService, status_provider: Optional[CaptureStatusProv
             return _render_chunk_detail(chunk, svc, tshark_args)
         if format == "json":
             return _render_chunk_json(chunk)
-        return FileResponse(path=chunk.path)
+        handle = svc.open_chunk_file(chunk)
+        if handle is None:
+            raise HTTPException(status_code=409, detail="Chunk is still being written")
+        return _render_open_pcap(handle)
 
     return app

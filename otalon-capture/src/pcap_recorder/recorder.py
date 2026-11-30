@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import threading
 from pathlib import Path
-from typing import IO, List, Optional
+from typing import IO, Callable, List, Optional
 
 from loguru import logger
 
@@ -23,6 +23,13 @@ class TcpdumpRecorder:
         self._lock = threading.Lock()
         self._process: Optional[subprocess.Popen[str]] = None
         self._stderr_thread: Optional[threading.Thread] = None
+        self._after_stop: Optional[Callable[[], object]] = None
+        self._forced_kill = False
+        self._stop_complete = False
+
+    def set_after_stop(self, callback: Callable[[], object]) -> None:
+        """Register finalization invoked only after a clean tcpdump exit."""
+        self._after_stop = callback
 
     @property
     def interface(self) -> str:
@@ -74,6 +81,8 @@ class TcpdumpRecorder:
         with self._lock:
             if self._process is not None and self._process.poll() is None:
                 raise RuntimeError("TcpdumpRecorder is already running.")
+            self._forced_kill = False
+            self._stop_complete = False
             command = self.build_command()
             logger.info("Starting tcpdump recorder: {command}", command=" ".join(command))
             try:
@@ -116,35 +125,58 @@ class TcpdumpRecorder:
         finally:
             stream.close()
 
-    def stop(self, timeout_s: float = 5.0) -> None:
-        """Stop tcpdump gracefully and ensure the subprocess is cleaned up."""
+    def stop(self, timeout_s: float = 5.0) -> Optional[bool]:
+        """Reap tcpdump and report whether its exit proves writer closure.
 
+        ``None`` means the child could not be reaped. ``False`` means it was
+        reaped but its disposition was not a clean zero exit.
+        """
+        callback: Optional[Callable[[], object]] = None
         with self._lock:
-            if self._process is None:
-                return
+            process = self._process
+            if process is None:
+                return False if self._forced_kill else self._stop_complete
             logger.info("Stopping tcpdump recorder.")
+            clean = self._terminate_process(process, timeout_s)
+            if clean is None:
+                return None
+            thread = self._stderr_thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
+            self._stderr_thread = None
+            self._process = None
+            self._stop_complete = True
+            if clean:
+                callback = self._after_stop
+            else:
+                logger.error("tcpdump did not exit cleanly; writer finalization skipped.")
+        if callback is not None:
+            callback()
+        return clean
+
+    def _terminate_process(self, process: subprocess.Popen[str], timeout_s: float) -> Optional[bool]:
+        """Return clean status, or None if the process is still unreaped."""
+        if process.poll() is None:
             try:
-                if self._process.poll() is None:
-                    try:
-                        self._process.terminate()
-                    except ProcessLookupError:
-                        pass
-                self._process.wait(timeout=timeout_s)
+                process.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            logger.warning("tcpdump did not exit within {timeout}s. Sending SIGKILL.", timeout=timeout_s)
+            self._forced_kill = True
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
-                logger.warning(
-                    "tcpdump did not exit within {timeout}s. Sending SIGKILL.",
-                    timeout=timeout_s,
-                )
-                try:
-                    self._process.kill()
-                except ProcessLookupError:
-                    pass
-                self._process.wait(timeout=timeout_s)
-            finally:
-                # PCAP-014: the drain thread ends at pipe EOF once the child
-                # is gone; join briefly so a straggler line still gets logged.
-                thread = self._stderr_thread
-                if thread is not None and thread.is_alive():
-                    thread.join(timeout=2.0)
-                self._stderr_thread = None
-                self._process = None
+                logger.error("tcpdump could not be reaped after SIGKILL; keeping process handle.")
+                return None
+            return False
+        except OSError:
+            logger.exception("tcpdump wait failed; keeping process handle and close watcher.")
+            return None
+        return not self._forced_kill and process.returncode == 0

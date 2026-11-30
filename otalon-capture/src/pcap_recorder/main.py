@@ -8,7 +8,7 @@ import signal
 import sys
 from datetime import timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import uvicorn
 from dotenv import load_dotenv
@@ -39,7 +39,7 @@ class RuntimeState:
         self.uvicorn_server: Optional[uvicorn.Server] = None
         self.ringbuffer_task: Optional[asyncio.Task[None]] = None
         self.capture_stats_task: Optional[asyncio.Task[None]] = None
-        self.acquisition = None
+        self.acquisition: Any = None
         self.acquisition_task: Optional[asyncio.Task[None]] = None
         self.http_task: Optional[asyncio.Task[None]] = None
         self._stop_task: Optional[asyncio.Task[None]] = None
@@ -238,9 +238,9 @@ async def _run_service(settings: PcapRecorderSettings, intent: CaptureIntent, st
                     await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             state.recorder = None
-            for task in (state.ringbuffer_task, state.capture_stats_task):
-                if task is not None:
-                    task.cancel()
+            for cleanup_task in (state.ringbuffer_task, state.capture_stats_task):
+                if cleanup_task is not None:
+                    cleanup_task.cancel()
             await asyncio.gather(
                 *[task for task in (state.ringbuffer_task, state.capture_stats_task) if task is not None],
                 return_exceptions=True,
@@ -254,6 +254,7 @@ async def _run_service(settings: PcapRecorderSettings, intent: CaptureIntent, st
                     from .lifecycle import AcquisitionPair
 
                     state.acquisition = AcquisitionPair(settings.pcap)
+                    state.acquisition.ringbuffer = ringbuffer
                     state.acquisition_task = asyncio.create_task(acquire())
                 break
             await asyncio.sleep(0.01)

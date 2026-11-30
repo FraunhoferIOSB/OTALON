@@ -29,6 +29,9 @@ class PcapChunkMeta:
     is_anomaly: bool = False
     pinned: bool = False
     labels: Dict[str, str] = field(default_factory=dict)
+    archive_pending: bool = False
+    finalized: bool = True
+    writer_managed: bool = False
 
 
 class PcapIndex:
@@ -130,6 +133,24 @@ class PcapIndex:
         logger.info("Marked {count} chunk(s) as anomaly.", count=len(updated))
         return updated
 
+    def request_archive(self, chunk_ids: Iterable[str], labels: Optional[Dict[str, str]] = None) -> List[PcapChunkMeta]:
+        """Persist anomaly custody and deferred archive intent atomically."""
+        labels = labels or {}
+        updated: List[PcapChunkMeta] = []
+        with self._lock:
+            for chunk_id in chunk_ids:
+                meta = self._entries.get(chunk_id)
+                if meta is None:
+                    continue
+                meta.is_anomaly = True
+                meta.pinned = True
+                meta.labels.update(labels)
+                meta.archive_pending = True
+                updated.append(meta)
+            if updated:
+                self._persist()
+        return updated
+
     def find_by_timerange(
         self, start: datetime, end: datetime, include_non_archive: bool = True
     ) -> List[PcapChunkMeta]:
@@ -149,10 +170,16 @@ class PcapIndex:
         return matches
 
     def list_all(self) -> List[PcapChunkMeta]:
-        return sorted(
-            self._entries.values(),
-            key=lambda meta: self._ensure_timezone(meta.start_ts),
-        )
+        with self._lock:
+            return sorted(
+                self._entries.values(),
+                key=lambda meta: self._ensure_timezone(meta.start_ts),
+            )
+
+    def get(self, chunk_id: str) -> Optional[PcapChunkMeta]:
+        """Return one indexed chunk under the index lock."""
+        with self._lock:
+            return self._entries.get(chunk_id)
 
     def list_anomalies(self) -> List[PcapChunkMeta]:
         return [meta for meta in self._entries.values() if meta.is_anomaly]
@@ -188,6 +215,9 @@ class PcapIndex:
                 is_anomaly=entry.get("is_anomaly", False),
                 pinned=entry.get("pinned", False),
                 labels=entry.get("labels", {}),
+                archive_pending=entry.get("archive_pending", entry.get("is_anomaly", False)),
+                finalized=entry.get("finalized", True),
+                writer_managed=entry.get("writer_managed", False),
             )
             self._entries[meta.filename] = meta
         logger.info("Loaded {count} indexed chunk(s).", count=len(self._entries))
@@ -241,6 +271,9 @@ class PcapIndex:
                     "is_anomaly": meta.is_anomaly,
                     "pinned": meta.pinned,
                     "labels": meta.labels,
+                    "archive_pending": meta.archive_pending,
+                    "finalized": meta.finalized,
+                    "writer_managed": meta.writer_managed,
                 }
                 for meta in self._entries.values()
             ]

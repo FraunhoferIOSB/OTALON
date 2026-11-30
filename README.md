@@ -104,5 +104,11 @@ spool, checkpoints and metrics, stops owned collectors and rebuilds/recreates
 reverted source: the approved old baseline rejects NONE, so never blindly boot
 that rollback in NONE or erase configuration/data to make it start.
 
+Native PCAP downloads expose only finalized chunks. Anomaly flags and labels
+are persisted before archival; a chunk still owned by the active writer remains
+pinned in place until a close-write or clean-stop boundary proves it complete.
+Archive installation does not overwrite a different existing file, preserving
+both the pending source and historical target for later reconciliation.
+
 Licensed under the [MIT License](LICENSE). Third-party components retain their
 own license terms and notices.
