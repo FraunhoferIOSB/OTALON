@@ -74,7 +74,10 @@ class ThreadSaveQueue
 
     void stop()
     {
-        is_stopped = true;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            is_stopped = true;
+        }
         cv.notify_all();
     }
 };

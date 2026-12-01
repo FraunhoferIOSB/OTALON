@@ -27,7 +27,12 @@ class NetworkCapture
     }
     py::dict get_next()
     {
-        MetricsForWindow m = tsq->wait_and_pop();
+        MetricsForWindow m = [&]() {
+            // The native queue can block; allow Python heartbeats and stop calls.
+            // Reacquire the GIL before constructing the Python dictionary below.
+            py::gil_scoped_release release;
+            return tsq->wait_and_pop();
+        }();
         return py::dict(
           "uci"_a = m.get_uci().as_uri(),
           "time"_a = m.get_record_start(),
