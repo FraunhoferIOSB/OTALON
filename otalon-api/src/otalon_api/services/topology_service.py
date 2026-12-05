@@ -662,10 +662,13 @@ class TopologyService:
             payload["isAnomaly"] = False
 
         anomalous_endpoints: set[str] = set()
+        # Identical alarm patterns have the same predicate; evaluate each once,
+        # preserving first-occurrence order and all matching semantics.
+        unique_patterns = tuple(dict.fromkeys(edge_patterns or []))
         for key, entry in edges.items():
             has = False
             ucis: list[str] = list(entry.get("ucis", []))
-            for pat in edge_patterns or []:
+            for pat in unique_patterns:
                 for u in ucis:
                     if match_uci_pattern(str(pat), str(u)):
                         has = True

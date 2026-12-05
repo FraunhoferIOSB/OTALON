@@ -332,3 +332,19 @@ def test_complete_cache_still_answers_matching_hashes_without_scoped_query() -> 
 
     assert results == [[proto_series_hash(PROTOCOL)]] * 2
     assert repo.needles == []
+
+
+def test_topology_duplicate_alarm_patterns_do_not_repeat_identical_match_work(monkeypatch: Any) -> None:
+    from otalon_api.services.topology_service import TopologyService
+
+    calls: list[tuple[str, str]] = []
+
+    def matching(pattern: str, uci: str) -> bool:
+        calls.append((pattern, uci))
+        return False
+
+    monkeypatch.setattr("otalon_api.services.topology_service.match_uci_pattern", matching)
+    edges = {("1", "2"): {"ucis": ["one", "two"]}}
+    TopologyService._mark_anomalies({}, {}, edges, {}, ["pattern-a", "pattern-a", "pattern-b"])
+    assert calls == [("pattern-a", "one"), ("pattern-a", "two"), ("pattern-b", "one"), ("pattern-b", "two")]
+    assert edges[("1", "2")]["is_anomaly"] is False
