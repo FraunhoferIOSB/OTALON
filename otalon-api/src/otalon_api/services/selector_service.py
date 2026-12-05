@@ -322,7 +322,7 @@ class ConnectionSelectorPopulation:
             return None
         wanted = str(request.alarm_group_id)
         for group_id, members in scope:
-            if group_id == wanted:
+            if group_id.replace("-", "") == wanted.replace("-", ""):
                 return members
         raise SelectorAlarmGroupNotFound(f"alarm group {wanted} is not in the loaded selector scope")
 

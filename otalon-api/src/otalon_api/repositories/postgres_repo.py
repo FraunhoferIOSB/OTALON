@@ -1543,13 +1543,13 @@ class PostgresRepository:
                 raise ValueError("selector alarm scope accepts at most 250 group IDs")
             if any(not isinstance(group_id, str) or not 1 <= len(group_id) <= 512 for group_id in supplied_ids):
                 raise ValueError("invalid selector alarm group ID")
-            params["group_ids"] = supplied_ids
+            params["group_ids"] = [group_id.replace("-", "") for group_id in supplied_ids]
             sql = """
                 SELECT id, module, start_timestamp, end_timestamp, series_ids,
                        primary_type, enrichment, is_active, multi_type
                 FROM alarms
                 WHERE start_timestamp <= %(stop)s AND end_timestamp >= %(start)s
-                  AND id = ANY(%(group_ids)s::text[])
+                  AND replace(id, '-', '') = ANY(%(group_ids)s::text[])
                 ORDER BY start_timestamp DESC, id ASC
             """
         rows = self._execute_query_with_timeout(sql, params, timeout_seconds=10)

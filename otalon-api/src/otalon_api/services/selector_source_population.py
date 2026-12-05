@@ -201,16 +201,19 @@ class SourceSelectorPopulation:
             group_ids = [str(g) for g in request.alarm_group_ids]
         groups = [dict(g) for g in self._postgres.query_selector_alarm_scope(request.start, request.stop, group_ids)]
         wanted = str(request.alarm_group_id) if request.alarm_group_id is not None else None
-        if wanted is not None and wanted not in {str(g["id"]) for g in groups}:
+        if wanted is not None and all(str(g["id"]).replace("-", "") != wanted.replace("-", "") for g in groups):
             from otalon_api.services.selector_service import SelectorAlarmGroupNotFound
 
             raise SelectorAlarmGroupNotFound(f"alarm group {wanted} is not in the loaded selector scope")
+
+        if wanted is not None:
+            wanted = next(str(g["id"]) for g in groups if str(g["id"]).replace("-", "") == wanted.replace("-", ""))
 
         if call.module == "mac_traffic":
             for group in groups:
                 macs = {m.lower() for m in extract_alarm_macs(group)}
                 call.mac_union |= macs
-                if wanted is not None and str(group["id"]) == wanted:
+                if wanted is not None and str(group["id"]).replace("-", "") == wanted.replace("-", ""):
                     call.mac_selected = macs
             return
 
