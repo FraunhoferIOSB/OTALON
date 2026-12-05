@@ -301,6 +301,21 @@ def test_point_alarm_direct_is_inclusive_and_fallback_widens_exactly_one_ms(monk
     assert pg.review_calls[1]["window_to"] == T0 + timedelta(seconds=1)  # ordinary window not widened
 
 
+def test_open_group_uses_request_stop_for_direct_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    open_group = group(1, [A])
+    open_group["end_timestamp"] = None
+    pg = FakePostgres([open_group])
+    pg.direct[("conn", A)] = {"features": ["a_feat"], "state": "BoundViolation", "rhythm_anomaly": False}
+    svc = make(pg)
+    stub_detail(svc, monkeypatch)
+    page = svc.alarm_page(req("conn", A))
+    assert page is not None
+    assert page.items[0].features == ["a_feat"] and page.items[0].state == "BoundViolation"
+    assert page.badge.features == ["a_feat"] and page.badge.state == "BoundViolation"
+    assert pg.direct_calls == [("conn", [A], T0, STOP)]
+    assert pg.review_calls == []
+
+
 def test_naive_timestamps_follow_time_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     naive = datetime(2026, 1, 1, 11, 0)
     pg = FakePostgres([group(1, [A], start=naive, end=naive)])

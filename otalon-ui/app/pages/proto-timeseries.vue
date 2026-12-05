@@ -405,7 +405,12 @@ async function updateAlarmScope(): Promise<void> {
   const changed = JSON.stringify(protoSourcesStore.selectorQuery.alarm_group_ids) !== JSON.stringify(patch.alarm_group_ids)
     || protoSourcesStore.selectorQuery.alarm_group_id !== patch.alarm_group_id
   if (changed) await protoSourcesStore.setSelectorQuery(patch)
-  if (!changed && protoSourcesStore.selectorSelectedSeriesId && protoSourcesStore.selectorDetail) {
+  if (
+    !unmounted
+    && selectedAlarmGroupId.value === requested
+    && protoSourcesStore.selectorSelectedSeriesId
+    && protoSourcesStore.selectorDetail
+  ) {
     await protoSourcesStore.loadSelectorAlarmPage(0, 100)
   }
 }

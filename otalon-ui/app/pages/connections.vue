@@ -550,7 +550,12 @@ async function updateAlarmScope(): Promise<void> {
   const changed = JSON.stringify(connectionsStore.selectorQuery.alarm_group_ids) !== JSON.stringify(patch.alarm_group_ids)
     || connectionsStore.selectorQuery.alarm_group_id !== patch.alarm_group_id
   if (changed) await connectionsStore.setSelectorQuery(patch)
-  if (!changed && connectionsStore.selectorSelectedSeriesId && connectionsStore.selectorDetail) {
+  if (
+    !unmounted
+    && selectedAlarmGroupId.value === requested
+    && connectionsStore.selectorSelectedSeriesId
+    && connectionsStore.selectorDetail
+  ) {
     await connectionsStore.loadSelectorAlarmPage(0, 100)
   }
 }

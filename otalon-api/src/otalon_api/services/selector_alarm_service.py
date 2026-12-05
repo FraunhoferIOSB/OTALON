@@ -133,7 +133,7 @@ class SelectorAlarmService:
             member = first_matching_member(expanded, candidates)
             if member is None:
                 continue
-            features, state, rhythm = self._evidence(group, member, expanded)
+            features, state, rhythm = self._evidence(group, member, expanded, request.stop)
             summaries.append(
                 (
                     SelectedAlarmSummary(
@@ -186,10 +186,16 @@ class SelectorAlarmService:
         )
 
     def _evidence(
-        self, group: dict[str, Any], member: str, expanded: Sequence[str]
+        self,
+        group: dict[str, Any],
+        member: str,
+        expanded: Sequence[str],
+        fallback_stop: Any = None,
     ) -> tuple[list[str], Literal["NoBounds", "BoundViolation"] | None, bool]:
         start_raw = group.get("start_timestamp")
         end_raw = group.get("end_timestamp")
+        if end_raw is None:
+            end_raw = fallback_stop
         if start_raw is None or end_raw is None:
             return [], None, False
         start = _instant(start_raw)

@@ -384,7 +384,12 @@ async function updateAlarmScope(): Promise<void> {
   const changed = JSON.stringify(macSourcesStore.selectorQuery.alarm_group_ids) !== JSON.stringify(patch.alarm_group_ids)
     || macSourcesStore.selectorQuery.alarm_group_id !== patch.alarm_group_id
   if (changed) await macSourcesStore.setSelectorQuery(patch)
-  if (!changed && macSourcesStore.selectorSelectedSeriesId && macSourcesStore.selectorDetail) {
+  if (
+    !unmounted
+    && selectedAlarmGroupId.value === requested
+    && macSourcesStore.selectorSelectedSeriesId
+    && macSourcesStore.selectorDetail
+  ) {
     await macSourcesStore.loadSelectorAlarmPage(0, 100)
   }
 }
