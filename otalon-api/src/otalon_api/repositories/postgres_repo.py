@@ -22,6 +22,7 @@ import psycopg2.extensions
 import psycopg2.extras
 from loguru import logger
 from otalon_common import calculate_bounds_correction
+from otalon_common.uci import parse_uci
 from psycopg2 import sql as psql
 from psycopg2.pool import ThreadedConnectionPool
 
@@ -613,6 +614,517 @@ class PostgresRepository:
             params,
         )
 
+    @staticmethod
+    def _bounded_series_population_ctes() -> str:
+        """Return the shared SQL-first population relation for bounded views."""
+        return """
+            WITH requested_modules AS (
+                SELECT module,
+                       CASE WHEN module = 'conn' THEN 'netcap' ELSE NULL END AS alias_module
+                FROM unnest(%(modules)s::text[]) AS requested(module)
+            ), source_selection AS (
+                SELECT requested.module,
+                       CASE
+                           WHEN EXISTS (SELECT 1 FROM bounds b WHERE b.module = requested.module)
+                               THEN requested.module
+                           WHEN requested.alias_module IS NOT NULL AND EXISTS (
+                               SELECT 1 FROM bounds b WHERE b.module = requested.alias_module
+                           ) THEN requested.alias_module
+                           ELSE requested.module
+                       END AS source_module
+                FROM requested_modules requested
+            ), selected_bounds AS (
+                SELECT source.module AS requested_module,
+                       b.series_id,
+                       b.trained_at,
+                        to_jsonb(b.lower_bounds) AS lower_bounds,
+                        to_jsonb(b.upper_bounds) AS upper_bounds
+                 FROM source_selection source
+                JOIN bounds b ON b.module = source.source_module
+                WHERE (%(exact_series_id)s::text IS NULL OR b.series_id = %(exact_series_id)s)
+            ), violation_source AS (
+                SELECT a.module,
+                       a.id AS event_id,
+                       a.series_id,
+                       a.start_ts,
+                       to_jsonb(a.violated_features) AS feature_json,
+                       to_jsonb(a.violated_feature_details) AS details_json
+                FROM anomalies a
+                JOIN requested_modules requested ON requested.module = a.module
+                WHERE a.anomaly_type = 'BoundViolation'
+                  AND a.series_id IS NOT NULL
+                  AND (%(exact_series_id)s::text IS NULL OR a.series_id = %(exact_series_id)s)
+                  AND (%(window_from)s::timestamptz IS NULL OR a.start_ts >= %(window_from)s)
+                  AND (%(window_to)s::timestamptz IS NULL OR a.start_ts < %(window_to)s)
+            ), violation_features AS (
+                SELECT source.module,
+                       source.event_id,
+                       source.series_id,
+                       source.start_ts,
+                        CASE
+                            WHEN jsonb_typeof(source.feature_json) IN ('array', 'string') THEN NULL::jsonb
+                            WHEN jsonb_typeof(source.details_json) = 'object'
+                                 AND source.details_json <> '{}'::jsonb THEN source.details_json
+                            ELSE NULL::jsonb
+                        END AS present_details,
+                       CASE
+                             WHEN jsonb_typeof(source.feature_json) = 'array' THEN to_jsonb(ARRAY(
+                                  SELECT CASE WHEN jsonb_typeof(feature_value) = 'string'
+                                              THEN feature_value #>> '{}'
+                                              ELSE feature_value::text END
+                                 FROM jsonb_array_elements(source.feature_json) AS array_item(feature_value)
+                                 WHERE feature_value <> 'null'::jsonb
+                                   AND feature_value <> 'false'::jsonb
+                                   AND feature_value <> '0'::jsonb
+                                   AND (jsonb_typeof(feature_value) <> 'string'
+                                        OR feature_value #>> '{}' <> '')
+                                   AND (jsonb_typeof(feature_value) <> 'object' OR feature_value <> '{}'::jsonb)
+                                   AND (jsonb_typeof(feature_value) <> 'array' OR feature_value <> '[]'::jsonb)
+                             ))
+                            WHEN jsonb_typeof(source.feature_json) = 'string' THEN
+                                to_jsonb(ARRAY(
+                                    SELECT btrim(feature_name)
+                                    FROM unnest(string_to_array(source.feature_json #>> '{}', ','))
+                                         AS names(feature_name)
+                                    WHERE btrim(feature_name) <> ''
+                                ))
+                           WHEN jsonb_typeof(source.details_json) = 'object' THEN COALESCE(
+                               (SELECT jsonb_agg(feature_key)
+                                FROM jsonb_object_keys(source.details_json) AS detail(feature_key)
+                                WHERE feature_key <> ''),
+                               '[]'::jsonb
+                           )
+                           ELSE '[]'::jsonb
+                       END AS feature_names
+                FROM violation_source source
+            ), violation_aggregate AS (
+                SELECT module,
+                       series_id,
+                       COUNT(*)::integer AS violation_count,
+                       MAX(start_ts) FILTER (WHERE start_ts IS NOT NULL) AS latest_event_ts
+                FROM violation_features
+                GROUP BY module, series_id
+            ), violation_feature_rows AS (
+                SELECT feature_event.module,
+                       feature_event.series_id,
+                       feature_event.event_id,
+                       feature_name
+                FROM violation_features feature_event
+                CROSS JOIN LATERAL jsonb_array_elements_text(
+                    CASE WHEN feature_event.present_details IS NULL
+                         THEN feature_event.feature_names
+                         ELSE (SELECT COALESCE(jsonb_agg(feature_key), '[]'::jsonb)
+                               FROM jsonb_object_keys(feature_event.present_details) AS detail(feature_key))
+                    END
+                ) AS feature(feature_name)
+                WHERE feature_event.start_ts IS NOT NULL AND feature_name <> ''
+            ), violation_feature_aggregate AS (
+                SELECT feature_event.module,
+                       feature_event.series_id,
+                       ARRAY_AGG(DISTINCT feature_name ORDER BY feature_name) AS affected_features
+                FROM violation_feature_rows feature_event
+                WHERE feature_name IS NOT NULL AND feature_name <> ''
+                GROUP BY feature_event.module, feature_event.series_id
+            ), no_bounds_aggregate AS (
+                SELECT a.module,
+                       a.series_id,
+                       COUNT(*)::integer AS nobounds_count,
+                       MAX(a.start_ts) AS latest_event_ts
+                FROM anomalies a
+                JOIN requested_modules requested ON requested.module = a.module
+                WHERE a.series_id IS NOT NULL
+                  AND a.start_ts IS NOT NULL
+                  AND (%(exact_series_id)s::text IS NULL OR a.series_id = %(exact_series_id)s)
+                  AND (%(window_from)s::timestamptz IS NULL OR a.start_ts >= %(window_from)s)
+                  AND (%(window_to)s::timestamptz IS NULL OR a.start_ts < %(window_to)s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bounds canonical
+                      WHERE canonical.module = a.module AND canonical.series_id = a.series_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM selected_bounds selected
+                      WHERE selected.requested_module = a.module AND selected.series_id = a.series_id
+                  )
+                GROUP BY a.module, a.series_id
+            ), population AS (
+                SELECT selected.requested_module AS module,
+                       selected.series_id,
+                       NULL::text AS series_display,
+                       CASE WHEN COALESCE(violation.violation_count, 0) > 0
+                            THEN 'BoundViolation' ELSE 'OK' END AS state,
+                       TRUE AS has_bounds,
+                       COALESCE(violation.violation_count, 0)::integer AS violation_count,
+                       0::integer AS nobounds_count,
+                        violation.latest_event_ts,
+                        CASE WHEN violation.latest_event_ts IS NOT NULL
+                             THEN 'BoundViolation' ELSE NULL END AS latest_event_type,
+                        COALESCE(feature_aggregate.affected_features, ARRAY[]::text[]) AS affected_features,
+                       selected.trained_at AS last_trained_at,
+                       COALESCE(violation.violation_count, 0) = 0 AS ok,
+                       selected.lower_bounds,
+                       selected.upper_bounds
+                FROM selected_bounds selected
+                LEFT JOIN violation_aggregate violation
+                  ON violation.module = selected.requested_module AND violation.series_id = selected.series_id
+                LEFT JOIN violation_feature_aggregate feature_aggregate
+                  ON feature_aggregate.module = selected.requested_module
+                 AND feature_aggregate.series_id = selected.series_id
+                UNION ALL
+                SELECT unbounded.module,
+                       unbounded.series_id,
+                       NULL::text AS series_display,
+                       'NoBounds'::text AS state,
+                       FALSE AS has_bounds,
+                       unbounded.nobounds_count AS violation_count,
+                       unbounded.nobounds_count,
+                       unbounded.latest_event_ts,
+                       'NoBounds'::text AS latest_event_type,
+                        ARRAY(
+                            SELECT DISTINCT feature_name
+                            FROM jsonb_array_elements_text((%(feature_map)s::jsonb) -> unbounded.module)
+                                 AS feature(feature_name)
+                            WHERE feature_name IS NOT NULL AND feature_name <> ''
+                            ORDER BY feature_name
+                        ) AS affected_features,
+                       NULL::timestamptz AS last_trained_at,
+                       FALSE AS ok,
+                       NULL::jsonb AS lower_bounds,
+                       NULL::jsonb AS upper_bounds
+                FROM no_bounds_aggregate unbounded
+            )
+        """
+
+    @staticmethod
+    def _bounded_series_order(sort: str, direction: str) -> str:
+        """Map the validated public sort vocabulary to fixed SQL fragments."""
+        direction_sql = "DESC" if direction == "desc" else "ASC"
+        sort_sql = {
+            "state": f"CASE state WHEN 'NoBounds' THEN 0 WHEN 'BoundViolation' THEN 1 ELSE 2 END {direction_sql}",
+            "module": f"CASE module WHEN 'mac_traffic' THEN 0 WHEN 'conn' THEN 1 ELSE 2 END {direction_sql}",
+            "series_id": f"series_id {direction_sql}",
+            "event_count": f"violation_count {direction_sql}",
+            "latest_event_ts": f"latest_event_ts IS NULL ASC, latest_event_ts {direction_sql}",
+        }
+        if sort not in sort_sql or direction not in {"asc", "desc"}:
+            raise ValueError("unsupported bounded-series sort")
+        return sort_sql[sort]
+
+    def query_bounded_series_view(
+        self,
+        *,
+        modules: Sequence[str],
+        window_from: datetime | None,
+        window_to: datetime | None,
+        feature_map: dict[str, list[str]],
+        query: str | None,
+        protocol_hashes: Sequence[str],
+        states: Sequence[str] | None,
+        sort: str = "state",
+        direction: str = "asc",
+        limit: int = 50,
+        offset: int = 0,
+        view: str = "page",
+    ) -> dict[str, Any]:
+        """Return a compact page, global cards and groups from one SQL snapshot."""
+        if view not in {"page", "summary", "groups"}:
+            raise ValueError("unsupported bounded-series view")
+        if view == "page":
+            self._bounded_series_order(sort, direction)
+        if query is not None and len(query) > 200:
+            raise ValueError("bounded-series search exceeds 200 characters")
+        if states is not None and (len(states) > 3 or len(set(states)) != len(states)):
+            raise ValueError("bounded-series states must be at most three distinct values")
+        if limit < 1 or limit > 250 or offset < 0:
+            raise ValueError("bounded-series pagination is outside the allowed range")
+        params: dict[str, Any] = {
+            "modules": list(modules),
+            "window_from": window_from,
+            "window_to": window_to,
+            "feature_map": json.dumps(feature_map),
+            "query": query,
+            "protocol_hashes": list(protocol_hashes),
+            "states": None if states is None else list(states),
+            "limit": limit,
+            "offset": offset,
+            "exact_series_id": None,
+        }
+        ctes = self._bounded_series_population_ctes()
+        if view == "summary":
+            sql = ctes + """
+                , filtered AS (
+                    SELECT * FROM population
+                    WHERE (%(query)s IS NULL OR lower(series_id) LIKE
+                           ('%%' || lower(%(query)s) || '%%') ESCAPE '\\'
+                           OR (module = 'proto_traffic' AND series_id = ANY(%(protocol_hashes)s::text[])))
+                ), cards AS (
+                    SELECT COUNT(*)::integer AS total,
+                           COUNT(*) FILTER (WHERE state = 'NoBounds')::integer AS no_bounds,
+                           COUNT(*) FILTER (WHERE state = 'BoundViolation')::integer AS bound_violation,
+                           COUNT(*) FILTER (WHERE state = 'OK')::integer AS ok_count,
+                           COALESCE(SUM(violation_count), 0)::integer AS event_count,
+                           COALESCE(SUM(nobounds_count), 0)::integer AS nobounds_count
+                    FROM filtered
+                )
+                SELECT total, no_bounds, bound_violation, ok_count, event_count, nobounds_count FROM cards
+            """
+        elif view == "groups":
+            # Group presentation order is part of the API contract, never caller-controlled.
+            sql = ctes + """
+                , filtered AS (
+                    SELECT * FROM population
+                    WHERE (%(query)s IS NULL OR lower(series_id) LIKE
+                           ('%%' || lower(%(query)s) || '%%') ESCAPE '\\'
+                           OR (module = 'proto_traffic' AND series_id = ANY(%(protocol_hashes)s::text[])))
+                      AND (%(states)s::text[] IS NULL OR state = ANY(%(states)s::text[]))
+                ), grouped AS (
+                    SELECT module, state, COUNT(*)::integer AS series_count,
+                           COALESCE(SUM(violation_count), 0)::integer AS event_count,
+                           COALESCE(SUM(nobounds_count), 0)::integer AS nobounds_count,
+                           MAX(latest_event_ts) AS latest_event_ts
+                    FROM filtered GROUP BY module, state
+                ), group_count AS (SELECT COUNT(*)::integer AS total FROM grouped),
+                group_page AS (
+                    SELECT * FROM grouped
+                    ORDER BY CASE module WHEN 'mac_traffic' THEN 0 WHEN 'conn' THEN 1 ELSE 2 END,
+                             CASE state WHEN 'NoBounds' THEN 0 WHEN 'BoundViolation' THEN 1 ELSE 2 END,
+                             module ASC
+                    LIMIT %(limit)s OFFSET %(offset)s
+                )
+                SELECT group_count.total,
+                       COALESCE((SELECT jsonb_agg(
+                                     to_jsonb(group_page)
+                                     ORDER BY CASE module WHEN 'mac_traffic' THEN 0 WHEN 'conn' THEN 1 ELSE 2 END,
+                                              CASE state WHEN 'NoBounds' THEN 0 WHEN 'BoundViolation' THEN 1 ELSE 2 END,
+                                              module ASC)
+                                 FROM group_page), '[]'::jsonb) AS items
+                FROM group_count
+            """
+        else:
+            order = self._bounded_series_order(sort, direction)
+            sql = ctes + f"""
+                , filtered AS (
+                    SELECT * FROM population
+                    WHERE (%(query)s IS NULL OR lower(series_id) LIKE
+                           ('%%' || lower(%(query)s) || '%%') ESCAPE '\\'
+                           OR (module = 'proto_traffic' AND series_id = ANY(%(protocol_hashes)s::text[])))
+                      AND (%(states)s::text[] IS NULL OR state = ANY(%(states)s::text[]))
+                ), population_count AS (SELECT COUNT(*)::integer AS total FROM filtered),
+                page AS (
+                    SELECT module, series_id, series_display, state, has_bounds,
+                           violation_count, nobounds_count, latest_event_ts, latest_event_type,
+                           affected_features, last_trained_at, ok
+                    FROM filtered
+                    ORDER BY {order}, module ASC, series_id ASC
+                    LIMIT %(limit)s OFFSET %(offset)s
+                )
+                SELECT population_count.total,
+                       COALESCE((SELECT jsonb_agg(to_jsonb(page)
+                                                  ORDER BY {order}, module ASC, series_id ASC)
+                                 FROM page), '[]'::jsonb) AS items
+                FROM population_count
+            """
+        rows = self._execute_query(sql, params)
+        return rows[0] if rows else {}
+
+    def query_bounded_series_detail(
+        self,
+        *,
+        module: str,
+        series_id: str,
+        window_from: datetime | None,
+        window_to: datetime | None,
+        feature_map: dict[str, list[str]],
+    ) -> dict[str, Any] | None:
+        """Load one selected fleet key, its envelope and full-window feature counts."""
+        if module not in {"conn", "mac_traffic", "proto_traffic"} or not 1 <= len(series_id) <= 512:
+            raise ValueError("invalid bounded-series identity")
+        self._validate_bounded_window(window_from, window_to)
+        params: dict[str, Any] = {
+            "modules": [module],
+            "window_from": window_from,
+            "window_to": window_to,
+            "feature_map": json.dumps(feature_map),
+            "series_id": series_id,
+            "module": module,
+            "exact_series_id": series_id,
+        }
+        sql = self._bounded_series_population_ctes() + """
+            , exact_item AS (
+                SELECT * FROM population WHERE module = %(module)s AND series_id = %(series_id)s
+            ), exact_feature_events AS (
+                SELECT event_id, feature_name
+                FROM violation_feature_rows
+                WHERE module = %(module)s
+                  AND series_id = %(series_id)s
+            ), feature_counts AS (
+                SELECT feature_name, COUNT(DISTINCT event_id)::integer AS event_count
+                FROM exact_feature_events GROUP BY feature_name
+            )
+            SELECT to_jsonb(exact_item) - 'lower_bounds' - 'upper_bounds' AS item,
+                   COALESCE(exact_item.lower_bounds, '{}'::jsonb) AS lower_bounds,
+                   COALESCE(exact_item.upper_bounds, '{}'::jsonb) AS upper_bounds,
+                   CASE WHEN exact_item.state = 'NoBounds' THEN COALESCE(
+                       (SELECT jsonb_object_agg(feature_name, exact_item.violation_count)
+                        FROM unnest(ARRAY(SELECT jsonb_array_elements_text(
+                            (%(feature_map)s::jsonb) -> exact_item.module))) AS features(feature_name)),
+                       '{}'::jsonb)
+                   ELSE COALESCE(
+                       (SELECT jsonb_object_agg(feature_name, event_count) FROM feature_counts), '{}'::jsonb)
+                   END AS feature_event_counts
+            FROM exact_item
+        """
+        rows = self._execute_query(sql, params)
+        return rows[0] if rows else None
+
+    def query_selector_review_evidence(
+        self,
+        *,
+        module: str,
+        series_id: str,
+        window_from: datetime,
+        window_to: datetime,
+        feature_map: dict[str, list[str]],
+    ) -> dict[str, Any] | None:
+        """Read one compact Bound Review evidence row for exactly one selected key."""
+        if module not in {"conn", "mac_traffic", "proto_traffic"} or not 1 <= len(series_id) <= 512:
+            raise ValueError("invalid bounded-series identity")
+        if window_from is None or window_to is None:
+            raise ValueError("selector review evidence requires a bounded window")
+        self._validate_bounded_window(window_from, window_to)
+        params: dict[str, Any] = {
+            "modules": [module],
+            "window_from": window_from,
+            "window_to": window_to,
+            "feature_map": json.dumps(feature_map),
+            "series_id": series_id,
+            "module": module,
+            "exact_series_id": series_id,
+        }
+        sql = self._bounded_series_population_ctes() + """
+            SELECT affected_features AS features, state, has_bounds, nobounds_count
+            FROM population
+            WHERE module = %(module)s AND series_id = %(series_id)s
+        """
+        rows = self._execute_query(sql, params)
+        return rows[0] if rows else None
+
+    def query_bounded_series_events(
+        self,
+        *,
+        module: str,
+        series_id: str,
+        window_from: datetime | None,
+        window_to: datetime | None,
+        feature_map: dict[str, list[str]],
+        limit: int,
+        offset: int,
+    ) -> dict[str, Any] | None:
+        """Return a truthful bounded event page for one existing review key."""
+        if module not in {"conn", "mac_traffic", "proto_traffic"} or not 1 <= len(series_id) <= 512:
+            raise ValueError("invalid bounded-series identity")
+        if limit < 1 or limit > 500 or offset < 0:
+            raise ValueError("bounded-event pagination is outside the allowed range")
+        self._validate_bounded_window(window_from, window_to)
+        params: dict[str, Any] = {
+            "modules": [module],
+            "window_from": window_from,
+            "window_to": window_to,
+            "feature_map": json.dumps(feature_map),
+            "series_id": series_id,
+            "module": module,
+            "exact_series_id": series_id,
+            "limit": limit,
+            "offset": offset,
+        }
+        sql = self._bounded_series_population_ctes() + """
+            , exact_item AS (
+                SELECT * FROM population WHERE module = %(module)s AND series_id = %(series_id)s
+            ), exact_events AS (
+                SELECT a.id AS event_sort_id, a.id::text AS event_id, a.start_ts AS ts,
+                       exact_item.module,
+                       to_jsonb(a.violated_features) AS feature_json,
+                       to_jsonb(a.violated_feature_details) AS details_json,
+                       exact_item.state
+                FROM exact_item
+                JOIN anomalies a ON a.module = exact_item.module AND a.series_id = exact_item.series_id
+                WHERE a.series_id IS NOT NULL AND a.start_ts IS NOT NULL
+                  AND (%(window_from)s::timestamptz IS NULL OR a.start_ts >= %(window_from)s)
+                  AND (%(window_to)s::timestamptz IS NULL OR a.start_ts < %(window_to)s)
+                  AND ((exact_item.state = 'BoundViolation' AND a.anomaly_type = 'BoundViolation')
+                       OR exact_item.state = 'NoBounds')
+            ), projected_events AS (
+                SELECT event_sort_id, event_id, ts, module,
+                       CASE WHEN state = 'NoBounds' THEN 'NoBounds' ELSE 'BoundViolation' END AS type,
+                        CASE WHEN state = 'NoBounds'
+                            THEN (%(feature_map)s::jsonb -> module)
+                            ELSE CASE
+                                WHEN jsonb_typeof(feature_json) = 'array' THEN to_jsonb(ARRAY(
+                                    SELECT CASE WHEN jsonb_typeof(feature_value) = 'string'
+                                                THEN feature_value #>> '{}'
+                                                ELSE feature_value::text END
+                                    FROM jsonb_array_elements(feature_json) AS array_item(feature_value)
+                                    WHERE feature_value <> 'null'::jsonb
+                                      AND feature_value <> 'false'::jsonb
+                                      AND feature_value <> '0'::jsonb
+                                      AND (jsonb_typeof(feature_value) <> 'string'
+                                           OR feature_value #>> '{}' <> '')
+                                      AND (jsonb_typeof(feature_value) <> 'object' OR feature_value <> '{}'::jsonb)
+                                      AND (jsonb_typeof(feature_value) <> 'array' OR feature_value <> '[]'::jsonb)
+                                ))
+                                WHEN jsonb_typeof(feature_json) = 'string'
+                                    THEN to_jsonb(ARRAY(
+                                        SELECT btrim(feature_name)
+                                        FROM unnest(string_to_array(feature_json #>> '{}', ',')) AS names(feature_name)
+                                        WHERE btrim(feature_name) <> ''
+                                    ))
+                                WHEN jsonb_typeof(details_json) = 'object' THEN COALESCE(
+                                    (SELECT jsonb_agg(feature_key)
+                                     FROM jsonb_object_keys(details_json) AS detail(feature_key)
+                                     WHERE feature_key <> ''), '[]'::jsonb)
+                                ELSE '[]'::jsonb
+                            END
+                       END AS features_json
+                FROM exact_events
+            ), event_count AS (SELECT COUNT(*)::integer AS total FROM projected_events),
+            event_page AS (
+                SELECT event_sort_id, event_id, ts, type,
+                       CASE WHEN type = 'NoBounds' THEN ARRAY(
+                           SELECT feature_name
+                           FROM jsonb_array_elements_text(features_json) WITH ORDINALITY
+                                AS feature(feature_name, feature_order)
+                           WHERE feature_name IS NOT NULL AND feature_name <> ''
+                           ORDER BY feature_order
+                       ) ELSE ARRAY(
+                           SELECT DISTINCT feature_name
+                           FROM jsonb_array_elements_text(features_json) AS feature(feature_name)
+                           WHERE feature_name IS NOT NULL AND feature_name <> ''
+                           ORDER BY feature_name
+                       ) END AS features
+                FROM projected_events
+                ORDER BY ts DESC, event_sort_id ASC
+                LIMIT %(limit)s OFFSET %(offset)s
+            )
+            SELECT event_count.total,
+                   COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                                 'event_id', event_id, 'ts', ts, 'type', type, 'features', features)
+                                 ORDER BY ts DESC, event_sort_id ASC)
+                             FROM event_page), '[]'::jsonb) AS items
+            FROM exact_item CROSS JOIN event_count
+        """
+        rows = self._execute_query(sql, params)
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _validate_bounded_window(window_from: datetime | None, window_to: datetime | None) -> None:
+        """Enforce aware, nonempty half-open windows at the repository boundary."""
+        for value in (window_from, window_to):
+            if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+                raise ValueError("bounded-series timestamps must be timezone-aware")
+        if window_from is None and window_to is not None:
+            raise ValueError("to requires from or since")
+        if window_from is not None and window_to is not None and window_from >= window_to:
+            raise ValueError("from must be before to")
+
     def preview_bounds_correction(
         self,
         module: str,
@@ -859,6 +1371,343 @@ class PostgresRepository:
             sql += " AND series_id = ANY(%(series_ids)s)"
             params["series_ids"] = list(series_ids)
         return self._execute_query(sql, params)
+
+    @staticmethod
+    def _validate_selector_module(module: str) -> None:
+        if module not in {"conn", "mac_traffic", "proto_traffic"}:
+            raise ValueError("invalid selector module")
+
+    @staticmethod
+    def _validate_selector_ids(series_ids: Sequence[str]) -> None:
+        if len(series_ids) > 250:
+            raise ValueError("selector lookup accepts at most 250 candidate IDs")
+        if any(not isinstance(series_id, str) or len(series_id) > 512 for series_id in series_ids):
+            raise ValueError("selector IDs must contain at most 512 characters")
+
+    def iter_selector_frequency_profiles(self, module: str) -> Iterator[list[dict[str, Any]]]:
+        """Stream compact canonical rhythm-profile identities in keyset batches."""
+        self._validate_selector_module(module)
+        batch_size = 250
+        with self._topology_connection() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                last_series_id: str | None = None
+                while True:
+                    if last_series_id is None:
+                        cur.execute(
+                            "SELECT series_id FROM frequency_profiles "
+                            "WHERE module = %s ORDER BY series_id ASC LIMIT %s",
+                            (module, batch_size),
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT series_id FROM frequency_profiles "
+                            "WHERE module = %s AND series_id > %s "
+                            "ORDER BY series_id ASC LIMIT %s",
+                            (module, last_series_id, batch_size),
+                        )
+                    rows = [dict(row) for row in cur.fetchmany(batch_size)]
+                    if not rows:
+                        break
+                    last_series_id = str(rows[-1]["series_id"])
+                    yield [{"series_id": str(row["series_id"]), "has_frequency_profile": True} for row in rows]
+
+    @staticmethod
+    def _selector_profile_base_key(series_id: str) -> tuple[str, ...]:
+        """Port-less base key using the profile-specific ``parse_uci`` convention."""
+        parts = parse_uci(series_id)
+        return (parts.src_mac, parts.dst_mac, parts.vlan, parts.ip_proto, parts.src_ip, parts.dst_ip, parts.protocols)
+
+    def query_selector_profile_flags(self, module: str, series_ids: Sequence[str]) -> dict[str, dict[str, bool]]:
+        """Return bounded canonical profile membership flags for exact candidates."""
+        self._validate_selector_module(module)
+        self._validate_selector_ids(series_ids)
+        if not series_ids:
+            return {}
+        if module == "conn":
+            sql = """
+                SELECT series_id, TRUE AS has_frequency_profile, FALSE AS has_bounds
+                FROM frequency_profiles
+                WHERE module = 'conn' AND series_id = ANY(%(candidate_ids)s)
+                UNION ALL
+                SELECT series_id, FALSE AS has_frequency_profile, TRUE AS has_bounds
+                FROM bounds
+                WHERE module = 'conn' AND series_id = ANY(%(candidate_ids)s)
+            """
+            # Profile-specific convention: parse_uci (split("/", 8)), exactly as
+            # TimeseriesService.profiled_series_ids. Membership is correlated across
+            # the WHOLE supplied list, so candidate chunks only bound each SQL array.
+            base_keys: dict[str, tuple[str, ...]] = {}
+            candidate_ids: dict[str, None] = {}
+            for series_id in series_ids:
+                parts = parse_uci(series_id)
+                prefix = f"{parts.src_mac}/{parts.dst_mac}/{parts.vlan}/{parts.ip_proto}/{parts.src_ip}/{parts.dst_ip}"
+                base_keys[series_id] = self._selector_profile_base_key(series_id)
+                candidate_ids[series_id] = None
+                candidate_ids[f"{prefix}/{parts.src_port}/*/{parts.protocols}"] = None
+                candidate_ids[f"{prefix}/*/{parts.dst_port}/{parts.protocols}"] = None
+                candidate_ids[f"{prefix}/*/*/{parts.protocols}"] = None
+            ordered_candidates = list(candidate_ids)
+            profiled_base_keys: set[tuple[str, ...]] = set()
+            frequency_base_keys: set[tuple[str, ...]] = set()
+            for offset in range(0, len(ordered_candidates), 250):
+                chunk = ordered_candidates[offset : offset + 250]
+                for row in self._execute_query(sql, {"candidate_ids": chunk}):
+                    profile_id = str(row["series_id"])
+                    if profile_id not in candidate_ids:
+                        continue
+                    profile_base_key = self._selector_profile_base_key(profile_id)
+                    profiled_base_keys.add(profile_base_key)
+                    if row["has_frequency_profile"]:
+                        frequency_base_keys.add(profile_base_key)
+            return {
+                series_id: {
+                    "profiled": base_keys[series_id] in profiled_base_keys,
+                    "has_frequency_profile": base_keys[series_id] in frequency_base_keys,
+                }
+                for series_id in series_ids
+            }
+        else:
+            sql = """
+                WITH requested AS (
+                    SELECT series_id FROM unnest(%(series_ids)s::text[]) AS input(series_id)
+                ), profile_flags AS (
+                    SELECT requested.series_id,
+                           EXISTS (
+                               SELECT 1 FROM frequency_profiles profile
+                               WHERE profile.module = %(module)s AND profile.series_id = requested.series_id
+                           ) AS has_frequency_profile,
+                           EXISTS (
+                               SELECT 1 FROM bounds bound
+                               WHERE bound.module = %(module)s AND bound.series_id = requested.series_id
+                           ) AS has_bounds
+                    FROM requested
+                )
+                SELECT series_id, has_frequency_profile,
+                       (has_frequency_profile OR has_bounds) AS profiled
+                FROM profile_flags
+            """
+        rows = self._execute_query(sql, {"module": module, "series_ids": list(series_ids)})
+        return {
+            str(row["series_id"]): {
+                "profiled": bool(row["profiled"]),
+                "has_frequency_profile": bool(row["has_frequency_profile"]),
+            }
+            for row in rows
+        }
+
+    def query_selector_exact_identity(self, module: str, series_id: str) -> dict[str, bool]:
+        """Return canonical exact-key bounds/frequency-profile EXISTS flags (no sibling or alias match)."""
+        self._validate_selector_module(module)
+        self._validate_selector_ids([series_id])
+        sql = """
+            SELECT
+                EXISTS (
+                    SELECT 1 FROM bounds bound
+                    WHERE bound.module = %(module)s AND bound.series_id = %(series_id)s
+                ) AS has_bounds,
+                EXISTS (
+                    SELECT 1 FROM frequency_profiles profile
+                    WHERE profile.module = %(module)s AND profile.series_id = %(series_id)s
+                ) AS has_frequency_profile
+        """
+        rows = self._execute_query(sql, {"module": module, "series_id": series_id})
+        row = rows[0] if rows else {}
+        return {
+            "has_bounds": bool(row.get("has_bounds")),
+            "has_frequency_profile": bool(row.get("has_frequency_profile")),
+        }
+
+    def query_selector_alarm_scope(
+        self,
+        start: datetime,
+        stop: datetime,
+        group_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read the legacy first-50 alarm window or exactly the supplied loaded scope."""
+        params: dict[str, Any] = {"start": start, "stop": stop}
+        if group_ids is None:
+            sql = """
+                SELECT id, module, start_timestamp, end_timestamp, series_ids,
+                       primary_type, enrichment, is_active, multi_type
+                FROM alarms
+                WHERE start_timestamp <= %(stop)s AND end_timestamp >= %(start)s
+                ORDER BY start_timestamp DESC
+                LIMIT 50
+            """
+        else:
+            supplied_ids = list(dict.fromkeys(group_ids))
+            if not supplied_ids:
+                return []
+            if len(supplied_ids) > 250:
+                raise ValueError("selector alarm scope accepts at most 250 group IDs")
+            if any(not isinstance(group_id, str) or not 1 <= len(group_id) <= 512 for group_id in supplied_ids):
+                raise ValueError("invalid selector alarm group ID")
+            params["group_ids"] = supplied_ids
+            sql = """
+                SELECT id, module, start_timestamp, end_timestamp, series_ids,
+                       primary_type, enrichment, is_active, multi_type
+                FROM alarms
+                WHERE start_timestamp <= %(stop)s AND end_timestamp >= %(start)s
+                  AND id = ANY(%(group_ids)s::text[])
+                ORDER BY start_timestamp DESC, id ASC
+            """
+        rows = self._execute_query_with_timeout(sql, params, timeout_seconds=10)
+        return self._deserialize_json_columns(rows)
+
+    def iter_selector_metadata_batches(
+        self,
+        ips: Sequence[str] | None = None,
+        macs: Sequence[str] | None = None,
+    ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
+        """Stream intended-segment selector metadata and every interface in source order.
+
+        With both filters omitted this explicitly performs a global metadata
+        scan. Supplied IP/MAC keys are trimmed and matched by their respective
+        source rules before the bounded device keyset LIMIT.
+        """
+        ip_keys = sorted({str(value).strip() for value in ips or () if str(value).strip()})
+        mac_keys = sorted({str(value).strip().lower() for value in macs or () if str(value).strip()})
+        if (ips is not None or macs is not None) and not ip_keys and not mac_keys:
+            return
+        if len(ip_keys) > 250 or len(mac_keys) > 250:
+            raise ValueError("selector metadata accepts at most 250 keys per type per batch")
+
+        batch_size = 250
+
+        with self._topology_connection() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                predicates = [
+                    "EXISTS (SELECT 1 FROM network_interfaces eligible "
+                    "WHERE eligible.device_id = d.id "
+                    "AND masklen(eligible.ipv4_address) = 32 "
+                    "AND eligible.ipv4_address <<= '192.168.0.0/24'::cidr)"
+                ]
+                candidate_params: list[Any] = []
+                candidate_clauses: list[str] = []
+                if ip_keys:
+                    candidate_clauses.append(
+                        "EXISTS (SELECT 1 FROM network_interfaces candidate_ip "
+                        "WHERE candidate_ip.device_id = d.id AND "
+                        "(CASE WHEN masklen(candidate_ip.ipv4_address) = 32 "
+                        "THEN host(candidate_ip.ipv4_address) ELSE candidate_ip.ipv4_address::text END) = ANY(%s))"
+                    )
+                    candidate_params.append(ip_keys)
+                if mac_keys:
+                    candidate_clauses.append(
+                        "EXISTS (SELECT 1 FROM network_interfaces candidate_mac "
+                        "WHERE candidate_mac.device_id = d.id AND "
+                        "lower(regexp_replace(COALESCE(candidate_mac.mac_address, ''), "
+                        "'^[[:space:]]+|[[:space:]]+$', '', 'g')) = ANY(%s))"
+                    )
+                    candidate_params.append(mac_keys)
+                if candidate_clauses:
+                    predicates.append("(" + " OR ".join(candidate_clauses) + ")")
+                last_id: Any = None
+                while True:
+                    cursor_clause = "d.id > %s AND " if last_id is not None else ""
+                    params = ([last_id] if last_id is not None else []) + candidate_params + [batch_size]
+                    cur.execute(
+                        "SELECT d.* FROM devices d WHERE "
+                        + cursor_clause
+                        + " AND ".join(predicates)
+                        + " ORDER BY d.id ASC LIMIT %s",
+                        tuple(params),
+                    )
+                    devices = [dict(row) for row in cur.fetchmany(batch_size)]
+                    if not devices:
+                        break
+                    last_id = devices[-1]["id"]
+                    device_ids = [int(row["id"]) for row in devices if row.get("id") is not None]
+                    cur.execute(
+                        "SELECT id, device_id, mac_address, ipv4_address, ipv6_address, "
+                        "subnet, last_scan_at, notes, source "
+                        "FROM network_interfaces WHERE device_id = ANY(%s) "
+                        "ORDER BY device_id ASC, id ASC",
+                        (device_ids,),
+                    )
+                    interface_rows: list[dict[str, Any]] = []
+                    while True:
+                        interface_batch = [dict(row) for row in cur.fetchmany(batch_size)]
+                        if not interface_batch:
+                            break
+                        interface_rows.extend(interface_batch)
+                    interfaces: dict[int, list[dict[str, Any]]] = {device_id: [] for device_id in device_ids}
+                    for row in interface_rows:
+                        device_id = row.get("device_id")
+                        if device_id is not None:
+                            interfaces.setdefault(int(device_id), []).append(row)
+                    yield devices, interfaces
+
+    def query_selector_direct_evidence(
+        self,
+        module: str,
+        series_ids: Sequence[str],
+        start: datetime,
+        stop: datetime,
+    ) -> dict[str, dict[str, Any]]:
+        """Aggregate only exact candidate anomaly evidence in the inclusive window."""
+        self._validate_selector_module(module)
+        self._validate_selector_ids(series_ids)
+        if not series_ids:
+            return {}
+        sql = """
+            WITH requested AS (
+                SELECT series_id FROM unnest(%(series_ids)s::text[]) AS input(series_id)
+            ), matching AS (
+                SELECT anomaly.series_id, anomaly.anomaly_type,
+                       to_jsonb(anomaly.violated_features) AS feature_json
+                FROM anomalies anomaly
+                JOIN requested ON requested.series_id = anomaly.series_id
+                WHERE anomaly.module = %(module)s
+                  AND anomaly.start_ts <= %(stop)s AND anomaly.end_ts >= %(start)s
+            ), flags AS (
+                SELECT series_id,
+                       bool_or(anomaly_type = 'NoBounds') AS no_bounds,
+                       bool_or(anomaly_type IN ('FrequencyAnomaly', 'AbsenceAnomaly')) AS rhythm_anomaly
+                FROM matching
+                GROUP BY series_id
+            ), feature_values AS (
+                SELECT matching.series_id, feature.value #>> '{}' AS feature
+                FROM matching
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(matching.feature_json) = 'array'
+                         THEN matching.feature_json ELSE '[]'::jsonb END
+                ) AS feature(value)
+                WHERE jsonb_typeof(feature.value) = 'string'
+            ), feature_sets AS (
+                SELECT series_id, array_agg(DISTINCT feature ORDER BY feature) AS features
+                FROM feature_values
+                GROUP BY series_id
+            ), candidate_result AS (
+                SELECT requested.series_id,
+                       COALESCE(feature_sets.features, ARRAY[]::text[]) AS features,
+                       COALESCE(flags.no_bounds, FALSE) AS no_bounds,
+                       COALESCE(flags.rhythm_anomaly, FALSE) AS rhythm_anomaly
+                FROM requested
+                LEFT JOIN feature_sets USING (series_id)
+                LEFT JOIN flags USING (series_id)
+            )
+            SELECT series_id, features,
+                   CASE WHEN no_bounds THEN 'NoBounds'
+                        WHEN cardinality(features) > 0 THEN 'BoundViolation'
+                        ELSE NULL END AS state,
+                   rhythm_anomaly
+            FROM candidate_result
+        """
+        rows = self._execute_query(
+            sql,
+            {"module": module, "series_ids": list(series_ids), "start": start, "stop": stop},
+        )
+        return {
+            str(row["series_id"]): {
+                "features": sorted(str(feature) for feature in (row.get("features") or [])),
+                "state": row.get("state"),
+                "rhythm_anomaly": bool(row["rhythm_anomaly"]),
+            }
+            for row in rows
+        }
 
     def query_profiled_series_ids(self, series_ids: Sequence[str]) -> set[str]:
         """Return requested conn series having bounds or rhythm profiles."""
@@ -1775,6 +2624,145 @@ class PostgresRepository:
                 continue
             result.setdefault(int(dev_id), []).append(row)
         return result
+
+    @staticmethod
+    def _topology_interfaces_for_batch(cur: Any, device_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """Read interfaces for one topology batch without losing device rows on failure."""
+        if not device_ids:
+            return {}
+        try:
+            cur.execute("SAVEPOINT topology_interfaces")
+            cur.execute(
+                "SELECT id, device_id, mac_address, ipv4_address, ipv6_address, "
+                "subnet, last_scan_at, notes, source "
+                "FROM network_interfaces WHERE device_id = ANY(%s) "
+                "ORDER BY device_id ASC, id ASC",
+                (device_ids,),
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+            cur.execute("RELEASE SAVEPOINT topology_interfaces")
+        except Exception as exc:
+            cur.execute("ROLLBACK TO SAVEPOINT topology_interfaces")
+            cur.execute("RELEASE SAVEPOINT topology_interfaces")
+            logger.warning("Topology interface batch failed (continuing without interfaces): {}", exc)
+            return {}
+
+        result: dict[int, list[dict[str, Any]]] = {device_id: [] for device_id in device_ids}
+        for row in rows:
+            device_id = row.get("device_id")
+            if device_id is not None:
+                result.setdefault(int(device_id), []).append(row)
+        return result
+
+    @contextmanager
+    def _topology_connection(self) -> Iterator[Any]:
+        """Yield a pooled connection for a topology iterator, releasing it on early close.
+
+        ``GeneratorExit`` (explicit ``close()`` or garbage collection of a
+        partially consumed iterator) is a ``BaseException`` and therefore
+        bypasses the ``except Exception``/``else`` cleanup in
+        :meth:`connection`, leaving the owned connection mid-transaction and
+        pool-owned. Here it is absorbed only while the inner ``connection()``
+        finishes its normal-exit path (open-transaction reset + ``putconn``),
+        then re-raised unchanged. Real exceptions are not intercepted and keep
+        the rollback/discard/propagate behavior of :meth:`connection`.
+        """
+        early_close: Optional[GeneratorExit] = None
+        with self.connection() as conn:
+            try:
+                yield conn
+            except GeneratorExit as exc:
+                early_close = exc
+        if early_close is not None:
+            raise early_close
+
+    def iter_topology_inventory_batches(
+        self,
+    ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
+        """Stream the complete topology inventory in a consistent bounded snapshot."""
+        batch_size = 250
+        with self._topology_connection() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                last_id: Any = None
+                while True:
+                    if last_id is None:
+                        cur.execute("SELECT * FROM devices ORDER BY id ASC LIMIT %s", (batch_size,))
+                    else:
+                        cur.execute(
+                            "SELECT * FROM devices WHERE id > %s ORDER BY id ASC LIMIT %s",
+                            (last_id, batch_size),
+                        )
+                    rows = [dict(row) for row in cur.fetchmany(batch_size)]
+                    if not rows:
+                        break
+                    last_id = rows[-1].get("id")
+                    device_ids = [int(row["id"]) for row in rows if row.get("id") is not None]
+                    interfaces = self._topology_interfaces_for_batch(cur, device_ids)
+                    yield rows, interfaces
+
+    def iter_topology_candidate_devices(
+        self, ips: Sequence[str], macs: Sequence[str]
+    ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
+        """Stream devices matching endpoint IP/MAC keys, retaining only bounded row batches."""
+        ip_keys = sorted({str(value) for value in ips if str(value)})
+        mac_keys = sorted(
+            {str(value or "").strip().lower().replace("-", ":") for value in macs if str(value or "").strip()}
+        )
+        predicate_keys = [("ip", value) for value in ip_keys] + [("mac", value) for value in mac_keys]
+        if not predicate_keys:
+            return
+
+        batch_size = 250
+        with self._topology_connection() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                for offset in range(0, len(predicate_keys), batch_size):
+                    chunk = predicate_keys[offset : offset + batch_size]
+                    chunk_ips = [value for kind, value in chunk if kind == "ip"]
+                    chunk_macs = [value for kind, value in chunk if kind == "mac"]
+                    predicates: list[str] = []
+                    predicate_params: list[Any] = []
+                    if chunk_ips:
+                        predicates.append(
+                            "EXISTS (SELECT 1 FROM network_interfaces ni "
+                            "WHERE ni.device_id = d.id AND "
+                            "(CASE WHEN masklen(ni.ipv4_address) = 32 THEN host(ni.ipv4_address) "
+                            "ELSE ni.ipv4_address::text END) = ANY(%s))"
+                        )
+                        predicate_params.append(chunk_ips)
+                    if chunk_macs:
+                        predicates.append(
+                            "EXISTS (SELECT 1 FROM network_interfaces ni "
+                            "WHERE ni.device_id = d.id AND "
+                            "lower(replace(regexp_replace(COALESCE(ni.mac_address, ''), "
+                            "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = ANY(%s))"
+                        )
+                        predicate_params.append(chunk_macs)
+
+                    last_id: Any = None
+                    while True:
+                        cursor_clause = "d.id > %s AND " if last_id is not None else ""
+                        params: list[Any] = []
+                        if last_id is not None:
+                            params.append(last_id)
+                        params.extend(predicate_params)
+                        params.append(batch_size)
+                        cur.execute(
+                            "SELECT d.* FROM devices d WHERE "
+                            + cursor_clause
+                            + "("
+                            + " OR ".join(predicates)
+                            + ") ORDER BY d.id ASC LIMIT %s",
+                            tuple(params),
+                        )
+                        rows = [dict(row) for row in cur.fetchmany(batch_size)]
+                        if not rows:
+                            break
+                        last_id = rows[-1].get("id")
+                        device_ids = [int(row["id"]) for row in rows if row.get("id") is not None]
+                        interfaces = self._topology_interfaces_for_batch(cur, device_ids)
+                        yield rows, interfaces
 
     def query_device_topology_view(self, device_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
         """Read aggregated active vulnerabilities per device from the view.

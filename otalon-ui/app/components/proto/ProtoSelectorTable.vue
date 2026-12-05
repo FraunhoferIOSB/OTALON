@@ -23,18 +23,21 @@
       dense
       virtual-scroll
       :virtual-scroll-sticky-size-start="28"
-      :rows="filteredProtos"
+      :rows="serverMode ? protos : filteredProtos"
       :columns="visibleColumns"
       row-key="id"
-      :rows-per-page-options="[0]"
-      :pagination="pagination"
-      hide-pagination
+      :rows-per-page-options="serverMode ? [25, 50, 100, 250] : [0]"
+      :pagination="tablePagination"
+      :loading="loading"
+      :hide-pagination="!serverMode"
+      @update:pagination="(value) => serverMode && value.rowsPerPage !== pageSize && requestPage(offset, value.rowsPerPage)"
       selection="single"
       no-data-label="No protocols available"
       no-results-label="No matching protocols"
       class="selector-table"
       :table-row-class-fn="(row) => (row.presence === 'silent' ? 'silent-profiled-row' : '')"
       @row-click="onRowClick"
+      @request="onTableRequest"
     >
       <template #no-data="{ message }">
         <div class="full-width column items-center q-pa-xl text-grey">
@@ -68,6 +71,15 @@
         </q-td>
       </template>
     </q-table>
+    <div v-if="serverMode" class="row items-center q-gutter-xs q-pa-xs">
+      <span v-if="selectedKey && !protos.some((row) => row.id === selectedKey)" class="text-caption text-muted">
+        Selected protocol is outside this page: {{ selectedKey }}
+      </span>
+      <span v-else class="text-caption text-muted">{{ totalRows }} protocols</span>
+      <span class="col" />
+      <q-btn flat dense label="Previous" :disable="offset <= 0 || loading" @click="requestPage(Math.max(0, offset - pageSize))" />
+      <q-btn flat dense label="Next" :disable="offset + pageSize >= totalRows || loading" @click="requestPage(offset + pageSize)" />
+    </div>
   </div>
 </template>
 
@@ -82,6 +94,14 @@ interface Props {
   showIdColumn?: boolean
   showSilentProfiled?: boolean
   silentProfiledCount?: number
+  serverMode?: boolean
+  totalRows?: number
+  offset?: number
+  pageSize?: number
+  sortBy?: string
+  descending?: boolean
+  loading?: boolean
+  selectedKey?: string | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -89,11 +109,21 @@ const props = withDefaults(defineProps<Props>(), {
   showIdColumn: false,
   showSilentProfiled: false,
   silentProfiledCount: 0,
+  serverMode: false,
+  totalRows: 0,
+  offset: 0,
+  pageSize: 50,
+  sortBy: 'identity',
+  descending: false,
+  loading: false,
+  selectedKey: null,
 })
 
 const emit = defineEmits<{
   select: [proto: ProtoSourceItem | null]
   'update:showSilentProfiled': [value: boolean]
+  'query-change': [query: { q: string }]
+  'page-request': [request: { offset: number; limit: number; sortBy?: string; descending?: boolean }]
 }>()
 
 const filterText = ref('')
@@ -103,6 +133,22 @@ const pagination = ref({
   rowsPerPage: 0,
   page: 1,
 })
+const tablePagination = computed(() => props.serverMode
+  ? {
+      page: Math.floor(props.offset / props.pageSize) + 1,
+      rowsPerPage: props.pageSize,
+      sortBy: props.sortBy === 'identity' ? undefined : props.sortBy,
+      descending: props.descending,
+      rowsNumber: props.totalRows,
+    }
+  : pagination.value)
+let filterTimer: ReturnType<typeof setTimeout> | undefined
+watch(filterText, (text) => {
+  if (!props.serverMode) return
+  clearTimeout(filterTimer)
+  filterTimer = setTimeout(() => emit('query-change', { q: text || '' }), 250)
+})
+onUnmounted(() => clearTimeout(filterTimer))
 
 const baseColumns: QTableColumn[] = [
   {
@@ -133,13 +179,17 @@ const baseColumns: QTableColumn[] = [
 ]
 
 const visibleColumns = computed<QTableColumn[]>(() => {
+  let columns: QTableColumn[]
   if (!props.showIdColumn) {
-    return baseColumns.filter((c) => c.name !== 'id')
+    columns = baseColumns.filter((c) => c.name !== 'id')
+  } else {
+    columns = baseColumns
   }
-  return baseColumns
+  return props.serverMode ? columns.map((column) => ({ ...column, sortable: false })) : columns
 })
 
 const filteredProtos = computed<(ProtoSourceItem & { state?: string })[]>(() => {
+  if (props.serverMode) return props.protos
   const result = props.protos
   const text = (filterText.value || '').toLowerCase()
   if (!text) return result
@@ -212,8 +262,30 @@ function onRowClick(_event: Event, row: ProtoSourceItem & { state?: string }): v
   emit('select', row)
 }
 
+function requestPage(offset: number, limit = props.pageSize): void {
+  emit('page-request', { offset, limit })
+}
+
+function onTableRequest(request: { pagination: { page: number; rowsPerPage: number; sortBy?: string; descending?: boolean } }): void {
+  if (!props.serverMode) return
+  const page = request.pagination
+  const sortBy = page.sortBy && ['state', 'protocol', 'id'].includes(page.sortBy)
+    ? page.sortBy === 'id' ? 'identity' : page.sortBy
+    : 'identity'
+  emit('page-request', {
+    offset: Math.max(0, (page.page - 1) * page.rowsPerPage),
+    limit: Math.min(250, Math.max(25, page.rowsPerPage)),
+    sortBy,
+    descending: page.descending,
+  })
+}
+
+let deliberatelyDeselected = false
+
 function autoSelectFirst(): void {
   if (selectedRows.value.length > 0) return
+  if (props.serverMode && deliberatelyDeselected) return
+  if (props.serverMode && props.selectedKey) return
   if (props.protos.length === 0) return
 
   if (props.initialProtoId) {
@@ -223,17 +295,23 @@ function autoSelectFirst(): void {
       emit('select', match)
       return
     }
+    if (props.serverMode) return
   }
+  if (props.serverMode && props.selectedKey) return
 
-  selectedRows.value = [props.protos[0]]
-  emit('select', props.protos[0])
+  const first = props.protos[0]
+  if (!first) return
+  selectedRows.value = [first]
+  emit('select', first)
 }
 
 watch(
   () => props.protos,
   (newProtos) => {
-    if (selectedRows.value.length > 0) {
-      const currentId = selectedRows.value[0].id
+    if (props.serverMode) return
+    const current = selectedRows.value[0]
+    if (current) {
+      const currentId = current.id
       const freshMatch = newProtos.find((p) => p.id === currentId)
       if (freshMatch) {
         selectedRows.value = [freshMatch]
@@ -245,6 +323,19 @@ watch(
     autoSelectFirst()
   },
 )
+
+watch([() => props.protos, () => props.selectedKey], ([rows, key], previous) => {
+  if (!props.serverMode) return
+  const selected = key ? rows.find((row) => row.id === key) : undefined
+  selectedRows.value = selected ? [selected] : []
+  if (key) {
+    deliberatelyDeselected = false
+    return
+  }
+  // A real selection that becomes null is a deliberate deselection: never reselect the first row.
+  if (previous?.[1]) deliberatelyDeselected = true
+  if (!props.initialProtoId) autoSelectFirst()
+}, { immediate: true })
 
 onMounted(() => {
   autoSelectFirst()

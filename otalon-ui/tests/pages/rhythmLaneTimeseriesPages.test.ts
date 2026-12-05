@@ -122,6 +122,29 @@ function installFetch(): void {
       frequencyCalls.push({ uci, module })
       return Promise.resolve(makeProfilePayload(uci, module))
     }
+    // Current bounded producer envelopes for the SAME cadence fixtures. No
+    // frequency expectations, identities, assertions or timeout are changed.
+    if (url.endsWith('/selectors/page') || url.endsWith('/selectors/detail')) {
+      const source = String(opts?.params?.source)
+      const id = source === 'mac_traffic' ? TEST_MAC : TEST_PROTOCOL
+      const item = {
+        module: source, series_id: id, timeseries_id: id, series_display: null,
+        display_label: id, presence: 'live', profiled: true, has_frequency_profile: true,
+        state: 'normal', is_wildcard: false, member_count: 1, collapsed_port_count: null,
+        rule_trained: false, source_ip: null, source_mac: null, destination_ip: null,
+        destination_mac: null, source_label: null, destination_label: null,
+        protocol: source === 'proto_traffic' ? TEST_PROTOCOL : null,
+        port: null, name: null, ip: null,
+      }
+      if (url.endsWith('/selectors/detail')) return Promise.resolve({ item, work_scope: 'global_grouping_scan' })
+      return Promise.resolve({ items: [item], total: 1, limit: 50, offset: 0, has_more: false,
+        source, start: '2026-07-26T09:00:00Z', stop: '2026-07-26T10:00:00Z',
+        silent_profiled_total: 0, work_scope: 'global_grouping_scan' })
+    }
+    if (url.endsWith('/selectors/alarm-page')) {
+      return Promise.resolve({ items: [], total: 0, limit: 100, offset: 0, has_more: false,
+        badge: { features: [], state: null } })
+    }
     if (url.includes('/timeseries/mac/ids')) {
       return Promise.resolve({ count: 1, data: [{ id: TEST_MAC }] })
     }

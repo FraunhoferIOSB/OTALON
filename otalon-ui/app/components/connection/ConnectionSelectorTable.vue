@@ -55,18 +55,21 @@
       dense
       virtual-scroll
       :virtual-scroll-sticky-size-start="28"
-      :rows="filteredConnections"
-      :columns="visibleColumns"
+      :rows="serverMode ? connections : filteredConnections"
+      :columns="serverMode ? visibleColumns.map((column) => ({ ...column, sortable: false })) : visibleColumns"
       row-key="uci"
-      :rows-per-page-options="[0]"
-      :pagination="pagination"
-      hide-pagination
+      :rows-per-page-options="serverMode ? [25, 50, 100, 250] : [0]"
+      :pagination="tablePagination"
+      :loading="loading"
+      :hide-pagination="!serverMode"
+      @update:pagination="(value) => serverMode && value.rowsPerPage !== pageSize && requestPage(offset, value.rowsPerPage)"
       selection="single"
       no-data-label="No connections available"
       no-results-label="No matching connections"
       class="selector-table"
       :table-row-class-fn="rowClass"
       @row-click="onRowClick"
+      @request="onTableRequest"
     >
       <template #no-data="{ message }">
         <div class="full-width column items-center q-pa-xl text-grey">
@@ -188,6 +191,15 @@
         </q-td>
       </template>
     </q-table>
+    <div v-if="serverMode" class="row items-center q-gutter-xs q-pa-xs">
+      <span v-if="selectedKey && !connections.some((row) => row.uci === selectedKey)" class="text-caption text-muted">
+        Selected connection is outside this page: {{ selectedKey }}
+      </span>
+      <span v-else class="text-caption text-muted">{{ totalRows }} connections</span>
+      <span class="col" />
+      <q-btn flat dense label="Previous" :disable="offset <= 0 || loading" @click="requestPage(Math.max(0, offset - pageSize))" />
+      <q-btn flat dense label="Next" :disable="offset + pageSize >= totalRows || loading" @click="requestPage(offset + pageSize)" />
+    </div>
   </div>
 </template>
 
@@ -211,6 +223,14 @@ interface Props {
   showSilentProfiled?: boolean
   silentProfiledCount?: number
   resolveLabel?: (ip: string | null, mac: string | null) => string
+  serverMode?: boolean
+  totalRows?: number
+  offset?: number
+  pageSize?: number
+  sortBy?: string
+  descending?: boolean
+  loading?: boolean
+  selectedKey?: string | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -220,11 +240,21 @@ const props = withDefaults(defineProps<Props>(), {
   showSilentProfiled: false,
   silentProfiledCount: 0,
   resolveLabel: undefined,
+  serverMode: false,
+  totalRows: 0,
+  offset: 0,
+  pageSize: 50,
+  sortBy: 'identity',
+  descending: false,
+  loading: false,
+  selectedKey: null,
 })
 
 const emit = defineEmits<{
   select: [connection: Connection | null]
   'update:showSilentProfiled': [value: boolean]
+  'query-change': [query: { source_q?: string; destination_q?: string; protocol_q?: string }]
+  'page-request': [request: { offset: number; limit: number; sortBy?: string; descending?: boolean }]
 }>()
 
 const silentToggleAriaLabel = computed(
@@ -252,6 +282,27 @@ const pagination = ref({
   rowsPerPage: 0,
   page: 1,
 })
+const tablePagination = computed(() => props.serverMode
+  ? {
+      page: Math.floor(props.offset / props.pageSize) + 1,
+      rowsPerPage: props.pageSize,
+      sortBy: props.sortBy === 'identity' ? undefined : props.sortBy,
+      descending: props.descending,
+      rowsNumber: props.totalRows,
+    }
+  : pagination.value)
+
+let filterTimer: ReturnType<typeof setTimeout> | undefined
+watch([filterSource, filterDest, filterProtocol], () => {
+  if (!props.serverMode) return
+  clearTimeout(filterTimer)
+  filterTimer = setTimeout(() => emit('query-change', {
+    source_q: filterSource.value || '',
+    destination_q: filterDest.value || '',
+    protocol_q: filterProtocol.value || '',
+  }), 250)
+})
+onUnmounted(() => clearTimeout(filterTimer))
 
 const baseColumns: QTableColumn[] = [
   {
@@ -319,6 +370,7 @@ function resolveLabelFor(row: Connection, endpoint: 'source' | 'destination'): s
 }
 
 const filteredConnections = computed<Connection[]>(() => {
+  if (props.serverMode) return props.connections
   let result = props.connections
   const src = (filterSource.value || '').toLowerCase()
   const dst = (filterDest.value || '').toLowerCase()
@@ -351,7 +403,7 @@ const filteredConnections = computed<Connection[]>(() => {
 })
 
 function protocolColor(protocol: string): string {
-  const p = protocol.split(':')[0].trim()
+  const p = (protocol.split(':')[0] ?? '').trim()
   if (p.includes('PROFINET')) return 'teal'
   if (p.includes('OPC_UA') || p.includes('OPC UA')) return 'blue'
   if (p.includes('LLDP')) return 'purple'
@@ -369,6 +421,24 @@ function onRowClick(_event: Event, row: Connection): void {
   emit('select', row)
 }
 
+function requestPage(offset: number, limit = props.pageSize): void {
+  emit('page-request', { offset, limit })
+}
+
+function onTableRequest(request: { pagination: { page: number; rowsPerPage: number; sortBy?: string; descending?: boolean } }): void {
+  if (!props.serverMode) return
+  const page = request.pagination
+  const sortBy = page.sortBy && ['state', 'source', 'destination', 'protocol', 'port'].includes(page.sortBy)
+    ? page.sortBy
+    : 'identity'
+  emit('page-request', {
+    offset: Math.max(0, (page.page - 1) * page.rowsPerPage),
+    limit: Math.min(250, Math.max(25, page.rowsPerPage)),
+    sortBy,
+    descending: page.descending,
+  })
+}
+
 /**
  * Auto-select a connection when the list first becomes available.
  *
@@ -377,9 +447,13 @@ function onRowClick(_event: Event, row: Connection): void {
  * fires as soon as the first batch arrives and selects either the
  * URL-requested UCI or the first row.
  */
+let deliberatelyDeselected = false
+
 function autoSelectFirst(): void {
   if (selectedRows.value.length > 0) return
+  if (props.serverMode && deliberatelyDeselected) return
   if (props.connections.length === 0) return
+  if (props.serverMode && props.selectedKey) return
 
   if (props.initialUci) {
     const match = props.connections.find((c) => c.uci === props.initialUci)
@@ -388,7 +462,9 @@ function autoSelectFirst(): void {
       emit('select', match)
       return
     }
+    if (props.serverMode) return
   }
+  if (props.serverMode && props.selectedKey) return
 
   // Never auto-select a silent row: the default landing state should be a
   // connection that is actually sending. Silent rows are opened deliberately.
@@ -401,8 +477,10 @@ function autoSelectFirst(): void {
 watch(
   () => props.connections,
   (newConnections) => {
-    if (selectedRows.value.length > 0) {
-      const currentUci = selectedRows.value[0].uci
+    if (props.serverMode) return
+    const current = selectedRows.value[0]
+    if (current) {
+      const currentUci = current.uci
       const freshMatch = newConnections.find((c) => c.uci === currentUci)
       if (freshMatch) {
         selectedRows.value = [freshMatch]
@@ -414,6 +492,19 @@ watch(
     autoSelectFirst()
   },
 )
+
+watch([() => props.connections, () => props.selectedKey], ([rows, key], previous) => {
+  if (!props.serverMode) return
+  const selected = key ? rows.find((row) => row.uci === key) : undefined
+  selectedRows.value = selected ? [selected] : []
+  if (key) {
+    deliberatelyDeselected = false
+    return
+  }
+  // A real selection that becomes null is a deliberate deselection: never reselect the first row.
+  if (previous?.[1]) deliberatelyDeselected = true
+  if (!props.initialUci) autoSelectFirst()
+}, { immediate: true })
 
 onMounted(() => {
   if (props.initialDeviceFilter) {

@@ -1,7 +1,7 @@
 <template>
   <div>
     <q-page class="mac-timeseries-page time-toolbar-page">
-      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate">
+      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate" @refresh="reload()">
         <div class="alarm-filter-panel row items-center no-wrap q-gutter-x-sm">
           <span class="alarm-filter-label text-caption text-muted">Alarm Filter</span>
           <q-select
@@ -31,19 +31,19 @@
       </SharedTimeToolbarRow>
 
       <SharedErrorBanner
-        :message="macSourcesStore.error ?? macTimeseriesStore.error"
-        @retry="reload()"
+        :message="explicitGroupError ?? macSourcesStore.selectorPageError ?? macSourcesStore.selectorDetailError ?? macSourcesStore.selectorAlarmPageError ?? macTimeseriesStore.error"
+        @retry="retryReads()"
         @dismiss="dismissError()"
       />
 
       <div class="splitter-wrapper" style="position: relative">
         <q-inner-loading
-          :showing="macSourcesStore.isLoading && macSourcesStore.macs.length === 0"
+          :showing="macSourcesStore.selectorPageLoading && !macSourcesStore.selectorPage"
           label="Loading MAC addresses…"
         />
 
         <q-splitter
-          v-show="macSourcesStore.macs.length > 0 || !macSourcesStore.isLoading"
+          v-show="!!macSourcesStore.selectorPage || (!initialDataLoading && !macSourcesStore.selectorPageError)"
           v-model="splitterModel"
           :limits="[20, 60]"
           class="mac-timeseries-splitter"
@@ -52,11 +52,21 @@
             <div class="panel-left q-pa-sm">
               <MacSelectorTable
                 v-model:show-silent-profiled="boundShowSilentProfiled"
-                :macs="selectableMacs"
+                :macs="selectorMacs"
                 :initial-mac="initialMac"
                 :visible-columns="boundVisibleTableColumns"
-                :silent-profiled-count="macTimeseriesStore.silentProfiledCount"
+                :silent-profiled-count="macSourcesStore.selectorPage?.silent_profiled_total ?? 0"
+                server-mode
+                :total-rows="macSourcesStore.selectorPage?.total ?? 0"
+                :offset="macSourcesStore.selectorQuery.offset"
+                :page-size="macSourcesStore.selectorQuery.limit"
+                :sort-by="macSourcesStore.selectorQuery.sort"
+                :descending="macSourcesStore.selectorQuery.direction === 'desc'"
+                :loading="macSourcesStore.selectorPageLoading"
+                :selected-key="macSourcesStore.selectorSelectedSeriesId"
                 @select="onMacSelect"
+                @query-change="onSelectorQuery"
+                @page-request="onPageRequest"
               />
             </div>
           </template>
@@ -65,7 +75,7 @@
             <div class="panel-right">
               <SharedPanelSubjectHeading
                 :label="selectedMacLabel"
-                :raw-id="macSourcesStore.selectedMac"
+                :raw-id="macSourcesStore.selectorSelectedSeriesId"
                 noun="asset"
                 :icon="DOMAIN_ICONS.assets"
                 :affected-features="selectedSeriesAlarmBadge.features"
@@ -75,14 +85,19 @@
                 :rhythm-anomaly="selectedAlarmRhythmAnomaly"
                 @reveal-feature="revealFeature"
               />
+              <div v-if="macSourcesStore.selectorAlarmPage" class="row items-center q-gutter-xs q-px-sm">
+                <span class="text-caption text-muted">{{ macSourcesStore.selectorAlarmPage.total }} alarms</span>
+                <q-btn flat dense label="Previous alarms" :disable="macSourcesStore.selectorAlarmPage.offset <= 0 || macSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(Math.max(0, macSourcesStore.selectorAlarmPage!.offset - macSourcesStore.selectorAlarmPage!.limit))" />
+                <q-btn flat dense label="Next alarms" :disable="!macSourcesStore.selectorAlarmPage.has_more || macSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(macSourcesStore.selectorAlarmPage!.offset + macSourcesStore.selectorAlarmPage!.limit)" />
+              </div>
               <ConnectionRhythmLane
-                v-if="macSourcesStore.selectedMac && displaySettings.featureToggles.rhythmVisible"
-                :selected-uci="macSourcesStore.selectedMac"
+                v-if="macSourcesStore.selectorSelectedSeriesId && displaySettings.featureToggles?.rhythmVisible"
+                :selected-uci="macSourcesStore.selectorSelectedSeriesId"
                 :arrival-times="arrivalTimes"
                 :time-range="chartTimeRange"
                 :affected-features="selectedAlarmAffectedFeatures"
-                :windows-visible="displaySettings.featureToggles.windowsVisible"
-                :forecast-visible="displaySettings.featureToggles.forecastVisible"
+                :windows-visible="displaySettings.featureToggles?.windowsVisible"
+                :forecast-visible="displaySettings.featureToggles?.forecastVisible"
                 module="mac_traffic"
               />
               <MacFeaturePlotGrid
@@ -92,7 +107,7 @@
                 v-model:show-envelope="boundShowEnvelope"
                 v-model:visible-table-columns="boundVisibleTableColumns"
                 v-model:sample-max-points="boundSampleMaxPoints"
-                :selected-mac="macSourcesStore.selectedMac"
+                :selected-mac="macSourcesStore.selectorSelectedSeriesId"
                 :all-timeseries="allTimeseries"
                 :feature-labels="featureLabels"
                 :default-features="macTimeseriesStore.defaultVisibleFeatures"
@@ -129,13 +144,10 @@
 
 <script setup lang="ts">
 import type { FeatureTimeseries, FeatureName, AnomalyInterval, EnvelopeMode } from '~/types/golden-data'
-import type { DeviceItem } from '~/types/api'
-import type { MacSourceItem } from '~/stores/macSourcesStore'
-import { buildAnomalousMacSet, extractAlarmMacs, groupAffectsMac } from '~/utils/mac-match'
+import type { AnomalyGroupItem } from '~/types/api'
 import { useMacSourcesStore } from '~/stores/macSourcesStore'
 import { useMacTimeseriesStore } from '~/stores/macTimeseriesStore'
 import { useFrequencyStore } from '~/stores/frequencyStore'
-import { useDevicesStore } from '~/stores/devicesStore'
 import { useAppStore } from '~/stores/appStore'
 import { useAlarmsStore } from '~/stores/alarmsStore'
 import { DOMAIN_ICONS } from '~/composables/useNavigation'
@@ -143,7 +155,14 @@ import { provideChatContext } from '~/composables/useChatContext'
 import { buildMacTimeseriesContribution, buildTimeseriesSummary } from '~/utils/chatContext'
 import type { FeatureToggleDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
 import { useDisplaySettings } from '~/composables/useDisplaySettings'
-import { getSelectedSeriesAlarmBadge } from '~/utils/alarm-badge'
+import {
+  explicitAlarmGroupError,
+  mergeScopeGroups,
+  selectorAlarmScope,
+  selectorBadge,
+  selectorMac,
+  selectorSort,
+} from '~/utils/selector-consumer'
 
 definePageMeta({
   title: 'Assets',
@@ -153,9 +172,9 @@ const route = useRoute()
 const appStore = useAppStore()
 const macSourcesStore = useMacSourcesStore()
 const macTimeseriesStore = useMacTimeseriesStore()
-const devicesStore = useDevicesStore()
 const alarmsStore = useAlarmsStore()
 const frequencyStore = useFrequencyStore()
+const initialDataLoading = ref(true)
 
 /**
  * Detection module whose frequency profiles this page inspects.
@@ -181,25 +200,35 @@ const {
   featureToggleDefaults: { rhythmVisible: true, windowsVisible: false, forecastVisible: true },
 })
 const selectedAlarmGroupId = ref<string | null>(null)
-const selectedAlarmAffectedFeatures = computed<string[]>(() => {
-  const group = alarmsStore.groups.find((item) => item.id === selectedAlarmGroupId.value)
-  return group
-    ? (alarmsStore.affectedFeaturesByGroup[group.id]?.bySeries[macSourcesStore.selectedMac ?? '']?.features ?? [])
-    : []
+
+/**
+ * Exact explicit alarm group (selected or deep-linked) that may lie outside the
+ * first-50 list. Held page-locally so the shared Alarms pagination state is not
+ * touched; `explicitGroupError` is set when the exact read fails or 404s.
+ */
+const explicitGroup = ref<AnomalyGroupItem | null>(null)
+const explicitGroupError = ref<string | null>(null)
+let explicitGroupRequest = 0
+let explicitInflight: { id: string; window: unknown; request: number; promise: Promise<boolean> } | null = null
+let unmounted = false
+
+/** First producer summary of the selected group; port-collapse members may differ from the selected key. */
+const selectedAlarmSummary = computed(() => {
+  const evidence = macSourcesStore.selectorAlarmPage?.items
+  if (!evidence || !selectedAlarmGroupId.value) return undefined
+  return evidence.find((item) => item.group_id === selectedAlarmGroupId.value)
 })
-const selectedAlarmRhythmAnomaly = computed<boolean>(() => {
-  const group = alarmsStore.groups.find((item) => item.id === selectedAlarmGroupId.value)
-  return group
-    ? (alarmsStore.affectedFeaturesByGroup[group.id]?.bySeries[macSourcesStore.selectedMac ?? '']?.rhythmAnomaly ??
-        false)
-    : false
-})
-const selectedSeriesAlarmBadge = computed(() =>
-  getSelectedSeriesAlarmBadge(alarmsStore.groups, alarmsStore.affectedFeaturesByGroup, [macSourcesStore.selectedMac ?? '']),
-)
+const selectedAlarmAffectedFeatures = computed<string[]>(() => selectedAlarmSummary.value?.features ?? [])
+const selectedAlarmRhythmAnomaly = computed<boolean>(() => selectedAlarmSummary.value?.rhythm_anomaly ?? false)
+const selectedSeriesAlarmBadge = computed(() => selectorBadge(macSourcesStore.selectorAlarmPage?.badge))
+const selectorMacs = computed(() => (macSourcesStore.selectorPage?.items ?? []).map(selectorMac))
 
 const initialMac = computed(() => (route.query.mac as string) ?? '')
 const initialAlarmGroup = computed(() => (route.query.alarmGroup as string) ?? '')
+if (initialMac.value) {
+  macSourcesStore.selectMac(initialMac.value)
+  macSourcesStore.selectSelectorSeries(initialMac.value)
+}
 
 const FEATURE_LABELS: Record<string, string> = {
   out_conn_count: 'Out Conn Count',
@@ -272,56 +301,181 @@ const boundSampleMaxPoints = computed<number>({
 
 const boundShowSilentProfiled = computed<boolean>({
   get: () => macTimeseriesStore.showSilentProfiled,
-  set: (value: boolean) => macTimeseriesStore.setShowSilentProfiled(value),
-})
-
-const alarmGroupOptions = computed(() => {
-  return alarmsStore.groups
-    .filter((g) => groupAffectsMac(g))
-    .map((g) => {
-      const macCount = extractAlarmMacs(g).length
-      const type = Array.isArray(g.primary_type) ? (g.primary_type[0] ?? '—') : g.primary_type
-      return {
-        label: `${type} (${macCount} MACs)`,
-        value: g.id,
-      }
+  set: (value: boolean) => {
+    macTimeseriesStore.setShowSilentProfiled(value)
+    void macSourcesStore.setSelectorQuery({ include_silent_profiled: value }).then(() => {
+      if (macSourcesStore.selectorSelectedSeriesId) return loadSelection()
     })
+  },
 })
 
-const anomalousMacs = computed<Set<string>>(() => buildAnomalousMacSet(alarmsStore.groups))
-
-function isBroadcastOrMulticastMac(mac: string): boolean {
-  const cleaned = mac.toLowerCase().replace(/[^a-f0-9]/g, '')
-  if (cleaned === 'ffffffffffff') return true
-  const first = parseInt(cleaned.substring(0, 2), 16)
-  return (first & 1) === 1
+/**
+ * Ensure the selected group is available for scoping.
+ *
+ * Groups inside the loaded first page need no request. Otherwise exactly one
+ * bounded read by ID is made and kept page-locally; the shared Alarms store
+ * state is never modified. Stale results (selection changed, newer request,
+ * window reload, unmount) are dropped and reported as non-authoritative. A 404
+ * or failed read leaves the group unresolved, so the scope fails closed
+ * instead of substituting other groups.
+ */
+async function ensureExplicitGroup(): Promise<boolean> {
+  const id = selectedAlarmGroupId.value
+  if (!id || alarmsStore.groups.some((group) => group.id === id)) {
+    explicitGroupRequest += 1
+    explicitInflight = null
+    explicitGroup.value = null
+    explicitGroupError.value = null
+    return true
+  }
+  if (explicitGroup.value?.id === id) {
+    explicitGroupError.value = null
+    return true
+  }
+  const windowAtStart = lastFetchParams.value
+  if (explicitInflight && explicitInflight.id === id && explicitInflight.window === windowAtStart) {
+    return explicitInflight.promise
+  }
+  const request = ++explicitGroupRequest
+  explicitGroup.value = null
+  explicitGroupError.value = null
+  const current = (): boolean => !unmounted
+    && request === explicitGroupRequest
+    && selectedAlarmGroupId.value === id
+    && lastFetchParams.value === windowAtStart
+  const promise = (async (): Promise<boolean> => {
+    try {
+      const group = await alarmsStore.fetchGroupById(id)
+      if (!current()) return false
+      explicitGroup.value = group
+      return true
+    } catch (error: unknown) {
+      if (!current()) return false
+      explicitGroupError.value = explicitAlarmGroupError(id, error)
+      return true
+    } finally {
+      if (explicitInflight?.request === request) explicitInflight = null
+    }
+  })()
+  explicitInflight = { id, window: windowAtStart, request, promise }
+  return promise
 }
 
-const filteredByAlarm = computed<MacSourceItem[]>(() => {
-  const enrich = (m: MacSourceItem): MacSourceItem =>
-    anomalousMacs.value.has(m.mac.toLowerCase()) ? { ...m, state: 'anomaly' } : { ...m, state: 'normal' }
+/** Alarm scope for the current selection; unresolved explicit selections fail closed. */
+function currentAlarmScope() {
+  return selectorAlarmScope(alarmsStore.groups, selectedAlarmGroupId.value, explicitGroup.value)
+}
 
-  const result = macSourcesStore.macs.filter((m) => !isBroadcastOrMulticastMac(m.mac)).map(enrich)
+/**
+ * Apply an exact `alarmGroup` deep link once. The ID is selected whether or not it
+ * is inside the loaded first page; groups outside it are read lazily by exact ID.
+ */
+function applyExactDeepLink(): void {
+  if (deepLinkApplied.value || selectedAlarmGroupId.value || !initialAlarmGroup.value) return
+  selectedAlarmGroupId.value = initialAlarmGroup.value
+  deepLinkApplied.value = true
+}
 
-  if (!selectedAlarmGroupId.value) {
-    return result
+async function updateAlarmScope(): Promise<void> {
+  const requested = selectedAlarmGroupId.value
+  const authoritative = await ensureExplicitGroup()
+  if (!authoritative || unmounted || selectedAlarmGroupId.value !== requested) return
+  const patch = currentAlarmScope()
+  const changed = JSON.stringify(macSourcesStore.selectorQuery.alarm_group_ids) !== JSON.stringify(patch.alarm_group_ids)
+    || macSourcesStore.selectorQuery.alarm_group_id !== patch.alarm_group_id
+  if (changed) await macSourcesStore.setSelectorQuery(patch)
+  if (!changed && macSourcesStore.selectorSelectedSeriesId && macSourcesStore.selectorDetail) {
+    await macSourcesStore.loadSelectorAlarmPage(0, 100)
   }
-  const group = alarmsStore.groups.find((g) => g.id === selectedAlarmGroupId.value)
-  if (!group) return result
-  const affectedMacs = new Set(extractAlarmMacs(group).map((s) => s.toLowerCase()))
-  return result.filter((m) => affectedMacs.has(m.mac.toLowerCase()))
+}
+
+function onSelectorQuery(query: { q: string }): void {
+  void macSourcesStore.setSelectorQuery(query)
+}
+
+function loadAlarmPage(offset: number): void {
+  void macSourcesStore.loadSelectorAlarmPage(offset, macSourcesStore.selectorAlarmPage?.limit ?? 100)
+}
+
+function onPageRequest(request: { offset: number; limit: number; sortBy?: string; descending?: boolean }): void {
+  const sort = selectorSort(request.sortBy, 'mac_traffic')
+  const direction = request.descending ? 'desc' : 'asc'
+  if (macSourcesStore.selectorQuery.sort !== sort || macSourcesStore.selectorQuery.direction !== direction) {
+    void macSourcesStore.setSelectorQuery({ sort, direction }).then(() => macSourcesStore.loadSelectorPage(0, request.limit))
+  } else {
+    void macSourcesStore.loadSelectorPage(request.offset, request.limit)
+  }
+}
+
+async function loadSelectedPlots(): Promise<void> {
+  const seriesId = macSourcesStore.selectorSelectedSeriesId
+  // No new request may start after the page is gone or once the selection was emptied.
+  if (!seriesId || unmounted) return
+  const { start, stop } = lastFetchParams.value
+  await Promise.allSettled([
+    macTimeseriesStore.fetchAllForMac(seriesId, start, stop),
+    frequencyStore.fetchProfile(seriesId, FREQUENCY_MODULE),
+  ])
+  // A stale continuation must not clear a NEWER selection's charts; only an emptied selection
+  // (or a page that was left while the request was in flight) clears.
+  if (unmounted || macSourcesStore.selectorSelectedSeriesId === null) {
+    macTimeseriesStore.plotData = {}
+    macTimeseriesStore.anomalyIntervals = []
+    frequencyStore.clear()
+  }
+}
+
+/** Bumped whenever the page changes or clears the selected key, so an in-flight load is never shared across selections. */
+let selectionEpoch = 0
+let selectionInflight: { key: string; promise: Promise<void> } | null = null
+
+/** Identical selection loads (same epoch, key, window and alarm scope) share one in-flight execution. */
+function loadSelection(): Promise<void> {
+  const selectedId = macSourcesStore.selectorSelectedSeriesId
+  if (!selectedId || unmounted) return Promise.resolve()
+  const query = macSourcesStore.selectorQuery
+  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null])
+  if (selectionInflight?.key === key) return selectionInflight.promise
+  const entry = { key, promise: runSelection(selectedId) }
+  selectionInflight = entry
+  const clear = (): void => {
+    if (selectionInflight === entry) selectionInflight = null
+  }
+  entry.promise.then(clear, clear)
+  return entry.promise
+}
+
+async function runSelection(selectedId: string): Promise<void> {
+  const windowAtStart = `${macSourcesStore.selectorQuery.start}|${macSourcesStore.selectorQuery.stop}`
+  // The store clears detail on selection/window change, so a matching cached detail is current for this window.
+  const detailCached = macSourcesStore.selectorDetail?.item.series_id === selectedId && !macSourcesStore.selectorDetailError
+  if (!detailCached) {
+    await macSourcesStore.loadSelectorDetail()
+  } else if (
+    (!macSourcesStore.selectorAlarmPage || macSourcesStore.selectorAlarmPageError)
+    && !macSourcesStore.selectorAlarmPageLoading
+  ) {
+    await macSourcesStore.loadSelectorAlarmPage(0, 100)
+  }
+  if (
+    unmounted
+    || `${macSourcesStore.selectorQuery.start}|${macSourcesStore.selectorQuery.stop}` !== windowAtStart
+    || macSourcesStore.selectorSelectedSeriesId !== selectedId
+    || macSourcesStore.selectorDetailError
+    || macSourcesStore.selectorDetail?.item.series_id !== selectedId
+  ) return
+  macSourcesStore.selectMac(selectedId)
+  await loadSelectedPlots()
+}
+
+watch(selectedAlarmGroupId, () => {
+  if (!unmounted && !initialDataLoading.value) void updateAlarmScope()
 })
 
-const selectableMacs = computed<MacSourceItem[]>(() => {
-  const live = new Set(filteredByAlarm.value.map((mac) => mac.mac))
-  if (!macTimeseriesStore.showSilentProfiled) return filteredByAlarm.value
-  return [
-    ...filteredByAlarm.value,
-    ...macTimeseriesStore.profiledMacs
-      .filter((mac) => !live.has(mac) && !isBroadcastOrMulticastMac(mac))
-      .map((mac) => ({ mac, name: null, ip: null, presence: 'silent' as const })),
-  ]
-})
+const alarmGroupOptions = computed(() => mergeScopeGroups(alarmsStore.groups, explicitGroup.value).map((group) => ({
+  label: Array.isArray(group.primary_type) ? group.primary_type[0] ?? '—' : group.primary_type,
+  value: group.id,
+})))
 
 const allTimeseries = computed<FeatureTimeseries[]>(() => {
   const plotData = macTimeseriesStore.visiblePlotData
@@ -368,60 +522,93 @@ const arrivalTimes = computed<string[]>(() => {
  * exists; the device inventory supplies hostnames for known assets.
  */
 const selectedMacLabel = computed<string | null>(() => {
-  const item = macSourcesStore.selectedMacItem
-  if (!item) return null
-  return item.name || item.mac
+  const item = macSourcesStore.selectorDetail?.item
+    ?? macSourcesStore.selectorPage?.items.find((row) => row.series_id === macSourcesStore.selectorSelectedSeriesId)
+  return item ? item.name || item.ip || item.series_id : null
 })
 
 async function loadInitialData(): Promise<void> {
+  initialDataLoading.value = true
   const params = appStore.freshApiTimeParams()
   lastFetchParams.value = params
   chartTimeRange.value = params
   const { start, stop } = params
 
   await Promise.allSettled([
-    macSourcesStore.fetchMacs(start, stop),
-    macTimeseriesStore.fetchProfiledMacs(),
     macTimeseriesStore.fetchFeatures(),
-    devicesStore.fetchDevices(),
     alarmsStore.fetchGroups({ module: undefined }, { start, stop }),
   ])
-  macTimeseriesStore.setLiveMacs(macSourcesStore.macs.map((mac) => mac.mac))
-  macTimeseriesStore.setLiveMacs(macSourcesStore.macs.map((mac) => mac.mac))
-
-  if (devicesStore.devices.length > 0) {
-    macSourcesStore.enrichWithDevices(devicesStore.devices as DeviceItem[])
+  if (unmounted) return
+  applyExactDeepLink()
+  const authoritative = await ensureExplicitGroup()
+  if (unmounted) return
+  const query = {
+    start,
+    stop,
+    nonzero: true,
+    include_silent_profiled: macTimeseriesStore.showSilentProfiled,
+    ...currentAlarmScope(),
   }
+  const queryChanged = Object.entries(query).some(([key, value]) =>
+    JSON.stringify(macSourcesStore.selectorQuery[key as keyof typeof macSourcesStore.selectorQuery]) !== JSON.stringify(value),
+  )
+  await macSourcesStore.setSelectorQuery(query)
+  if (unmounted) return
+  if (!queryChanged) await macSourcesStore.refreshSelectorPage()
+  if (
+    !unmounted
+    && macSourcesStore.selectorSelectedSeriesId
+    && !macSourcesStore.selectorDetail
+    && !macSourcesStore.selectorDetailError
+  ) {
+    await loadSelection()
+  }
+  if (unmounted) return
+  initialDataLoading.value = false
+  // The selection changed or the window moved while the exact group read was pending.
+  if (!authoritative) void updateAlarmScope()
 }
 
 async function reload(): Promise<void> {
   await loadInitialData()
-  if (macSourcesStore.selectedMac) {
-    const params = lastFetchParams.value
-    chartTimeRange.value = params
-    const { start, stop } = params
-    await Promise.allSettled([
-      macTimeseriesStore.fetchAllForMac(macSourcesStore.selectedMac, start, stop),
-      frequencyStore.fetchProfile(macSourcesStore.selectedMac, FREQUENCY_MODULE),
-    ])
-  }
+  if (!unmounted && macSourcesStore.selectorSelectedSeriesId) await loadSelection()
+}
+
+function retryReads(): void {
+  if (explicitGroupError.value) void updateAlarmScope()
+  else if (macSourcesStore.selectorPageError) void macSourcesStore.refreshSelectorPage()
+  else if (macSourcesStore.selectorAlarmPageError) {
+    void macSourcesStore.loadSelectorAlarmPage(macSourcesStore.selectorAlarmPage?.offset ?? 0, macSourcesStore.selectorAlarmPage?.limit ?? 100)
+  } else if (macSourcesStore.selectorDetailError && macSourcesStore.selectorSelectedSeriesId) void loadSelection()
+  else void reload()
 }
 
 function dismissError(): void {
-  macSourcesStore.error = null
+  explicitGroupError.value = null
+  macSourcesStore.selectorPageError = null
+  macSourcesStore.selectorDetailError = null
+  macSourcesStore.selectorAlarmPageError = null
   macTimeseriesStore.error = null
 }
 
-function onMacSelect(macItem: { mac: string } | null): void {
+async function onMacSelect(macItem: { mac: string } | null): Promise<void> {
+  if (unmounted) return
   if (macItem) {
+    const previousId = macSourcesStore.selectorSelectedSeriesId
     macSourcesStore.selectMac(macItem.mac)
-    const params = lastFetchParams.value
-    chartTimeRange.value = params
-    const { start, stop } = params
-    macTimeseriesStore.fetchAllForMac(macItem.mac, start, stop)
-    frequencyStore.fetchProfile(macItem.mac, FREQUENCY_MODULE)
+    macSourcesStore.selectSelectorSeries(macItem.mac)
+    // Same-ID click keeps cached detail, alarms and charts; only a real selection change clears them.
+    if (previousId !== macItem.mac) {
+      selectionEpoch += 1
+      macTimeseriesStore.plotData = {}
+      macTimeseriesStore.anomalyIntervals = []
+      frequencyStore.clear()
+    }
+    await loadSelection()
   } else {
+    selectionEpoch += 1
     macSourcesStore.selectMac(null)
+    macSourcesStore.selectSelectorSeries(null)
     macTimeseriesStore.plotData = {}
     macTimeseriesStore.anomalyIntervals = []
     frequencyStore.clear()
@@ -433,17 +620,23 @@ async function softReload(): Promise<void> {
   lastFetchParams.value = params
   chartTimeRange.value = params
   const { start, stop } = params
-  await Promise.allSettled([
-    macSourcesStore.fetchMacs(start, stop),
-    ...(macTimeseriesStore.showSilentProfiled ? [macTimeseriesStore.fetchProfiledMacs()] : []),
-    alarmsStore.fetchGroups({ module: undefined }, { start, stop }),
-  ])
-  if (macSourcesStore.selectedMac) {
-    await Promise.allSettled([
-      macTimeseriesStore.fetchAllForMac(macSourcesStore.selectedMac, start, stop),
-      frequencyStore.fetchProfile(macSourcesStore.selectedMac, FREQUENCY_MODULE),
-    ])
+  await alarmsStore.fetchGroups({ module: undefined }, { start, stop })
+  if (unmounted) return
+  await ensureExplicitGroup()
+  if (unmounted) return
+  const patch = {
+    start,
+    stop,
+    include_silent_profiled: macTimeseriesStore.showSilentProfiled,
+    ...currentAlarmScope(),
   }
+  const changed = Object.entries(patch).some(([key, value]) =>
+    JSON.stringify(macSourcesStore.selectorQuery[key as keyof typeof macSourcesStore.selectorQuery]) !== JSON.stringify(value),
+  )
+  await macSourcesStore.setSelectorQuery(patch)
+  if (unmounted) return
+  if (!changed) await macSourcesStore.refreshSelectorPage()
+  if (!unmounted && macSourcesStore.selectorSelectedSeriesId) await loadSelection()
 }
 
 function onTimeUpdate(): void {
@@ -451,21 +644,8 @@ function onTimeUpdate(): void {
 }
 
 async function pollLiveData(): Promise<void> {
-  const params = appStore.freshApiTimeParams()
-  lastFetchParams.value = params
-  chartTimeRange.value = params
-  const { start, stop } = params
-
-  macSourcesStore.fetchMacs(start, stop)
-  if (macTimeseriesStore.showSilentProfiled) macTimeseriesStore.fetchProfiledMacs()
-  alarmsStore.fetchGroups({ module: undefined }, { start, stop })
-
-  if (!macSourcesStore.selectedMac) return
   if (macTimeseriesStore.isLoading) return
-  await Promise.allSettled([
-    macTimeseriesStore.fetchAllForMac(macSourcesStore.selectedMac, start, stop),
-    frequencyStore.fetchProfile(macSourcesStore.selectedMac, FREQUENCY_MODULE),
-  ])
+  await softReload()
 }
 
 const liveEnabled = computed(() => appStore.liveMode)
@@ -480,11 +660,13 @@ watch(
   },
 )
 
+
 const deepLinkApplied = ref(false)
 
 watch(
   () => alarmsStore.groups,
   (groups) => {
+    if (initialDataLoading.value) return
     if (deepLinkApplied.value) return
     if (groups.length === 0) return
     if (!initialAlarmGroup.value) {
@@ -496,6 +678,9 @@ watch(
     if (match) {
       selectedAlarmGroupId.value = match.id
       deepLinkApplied.value = true
+    } else {
+      // Exact group outside the loaded first page: select it; it is read lazily by ID.
+      applyExactDeepLink()
     }
   },
   { immediate: true },
@@ -511,7 +696,7 @@ watch(selectedAlarmGroupId, (val, prev) => {
 })
 
 onMounted(() => {
-  loadInitialData()
+  void loadInitialData()
 })
 
 /**
@@ -524,23 +709,30 @@ onMounted(() => {
  * the page is gone.
  */
 onUnmounted(() => {
+  unmounted = true
   frequencyStore.clear()
 })
 
 provideChatContext(() => {
-  const macItem = macSourcesStore.selectedMacItem
   const contrib = buildMacTimeseriesContribution({
-    macs: filteredByAlarm.value.map((m) => ({ mac: m.mac, name: m.name, state: m.state })),
-    selectedMac: macItem ? { mac: macItem.mac, name: macItem.name, ip: macItem.ip, state: macItem.state } : null,
+    macs: selectorMacs.value.map((m) => ({ mac: m.mac, name: m.name, state: m.state })),
+    selectedMac: macSourcesStore.selectorSelectedSeriesId
+      ? {
+          mac: macSourcesStore.selectorSelectedSeriesId,
+          name: macSourcesStore.selectorDetail?.item.name ?? null,
+          ip: macSourcesStore.selectorDetail?.item.ip ?? null,
+          state: macSourcesStore.selectorDetail?.item.state,
+        }
+      : null,
     filters: {
       alarm_group_id: selectedAlarmGroupId.value ?? null,
     },
-    totalMacs: macSourcesStore.macs.length,
+    totalMacs: macSourcesStore.selectorPage?.total ?? 0,
   })
 
-  if (macItem) {
+  if (macSourcesStore.selectorSelectedSeriesId) {
     const summaryTable = buildTimeseriesSummary({
-      seriesId: macItem.mac,
+      seriesId: macSourcesStore.selectorSelectedSeriesId,
       plotData: macTimeseriesStore.visiblePlotData,
       featureLabels: FEATURE_LABELS,
     })

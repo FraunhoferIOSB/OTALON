@@ -33,6 +33,7 @@ from otalon_api.api.v1.pcap_import import (
     router as pcap_import_router,
 )
 from otalon_api.api.v1.scans import router as scans_router
+from otalon_api.api.v1.series_selectors import router as series_selectors_router
 from otalon_api.api.v1.status import router as status_router
 from otalon_api.api.v1.subagent_jobs import router as subagent_jobs_router
 from otalon_api.api.v1.timeseries import router as timeseries_router
@@ -302,6 +303,7 @@ app.include_router(timeseries_mac_router)
 app.include_router(timeseries_proto_router)
 app.include_router(anomalies_mac_router)
 app.include_router(anomalies_proto_router)
+app.include_router(series_selectors_router)
 app.include_router(timeseries_router)
 app.include_router(anomalies_router)
 app.include_router(frequency_router)

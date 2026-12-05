@@ -1,7 +1,7 @@
 <template>
   <div>
     <q-page class="connections-page time-toolbar-page">
-      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate">
+      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate" @refresh="reload()">
         <div class="alarm-filter-panel row items-center no-wrap q-gutter-x-sm">
           <span class="alarm-filter-label text-caption text-muted">Alarm Filter</span>
           <q-select
@@ -31,19 +31,19 @@
       </SharedTimeToolbarRow>
 
       <SharedErrorBanner
-        :message="connectionsStore.error ?? timeseriesStore.error"
-        @retry="reload()"
+        :message="explicitGroupError ?? connectionsStore.selectorPageError ?? connectionsStore.selectorDetailError ?? connectionsStore.selectorAlarmPageError ?? timeseriesStore.error"
+        @retry="retryReads()"
         @dismiss="dismissError()"
       />
 
       <div class="splitter-wrapper" style="position: relative">
         <q-inner-loading
-          :showing="connectionsStore.isLoading && connectionsStore.connections.length === 0"
+          :showing="connectionsStore.selectorPageLoading && !connectionsStore.selectorPage"
           label="Loading connections…"
         />
 
         <q-splitter
-          v-show="connectionsStore.connections.length > 0 || !connectionsStore.isLoading"
+          v-show="!!connectionsStore.selectorPage || (!initialDataLoading && !connectionsStore.selectorPageError)"
           v-model="splitterModel"
           :limits="[20, 60]"
           class="connections-splitter"
@@ -53,13 +53,23 @@
               <ConnectionSelectorTable
                 ref="selectorTable"
                 v-model:show-silent-profiled="boundShowSilentProfiled"
-                :connections="filteredByAlarm"
+                :connections="selectorConnections"
                 :initial-uci="initialUci"
                 :initial-device-filter="initialDeviceFilter"
-                :show-port-column="boundShowPortColumn"
-                :silent-profiled-count="connectionsStore.silentProfiledCount"
                 :resolve-label="deviceLookup.labelForEndpoint"
+                :show-port-column="boundShowPortColumn"
+                :silent-profiled-count="connectionsStore.selectorPage?.silent_profiled_total ?? 0"
+                server-mode
+                :total-rows="connectionsStore.selectorPage?.total ?? 0"
+                :offset="connectionsStore.selectorQuery.offset"
+                :page-size="connectionsStore.selectorQuery.limit"
+                :sort-by="connectionsStore.selectorQuery.sort"
+                :descending="connectionsStore.selectorQuery.direction === 'desc'"
+                :loading="connectionsStore.selectorPageLoading"
+                :selected-key="connectionsStore.selectorSelectedSeriesId"
                 @select="onConnectionSelect"
+                @query-change="onSelectorQuery"
+                @page-request="onPageRequest"
               />
             </div>
           </template>
@@ -68,7 +78,7 @@
             <div class="panel-right">
               <SharedPanelSubjectHeading
                 :label="selectedConnectionLabel"
-                :raw-id="connectionsStore.selectedUci"
+                :raw-id="connectionsStore.selectorSelectedSeriesId"
                 noun="connection"
                 :icon="DOMAIN_ICONS.connections"
                 :affected-features="selectedSeriesAlarmBadge.features"
@@ -78,14 +88,19 @@
                 :rhythm-anomaly="selectedAlarmRhythmAnomaly"
                 @reveal-feature="revealFeature"
               />
+              <div v-if="connectionsStore.selectorAlarmPage" class="row items-center q-gutter-xs q-px-sm">
+                <span class="text-caption text-muted">{{ connectionsStore.selectorAlarmPage.total }} alarms</span>
+                <q-btn flat dense label="Previous alarms" :disable="connectionsStore.selectorAlarmPage.offset <= 0 || connectionsStore.selectorAlarmPageLoading" @click="loadAlarmPage(Math.max(0, connectionsStore.selectorAlarmPage!.offset - connectionsStore.selectorAlarmPage!.limit))" />
+                <q-btn flat dense label="Next alarms" :disable="!connectionsStore.selectorAlarmPage.has_more || connectionsStore.selectorAlarmPageLoading" @click="loadAlarmPage(connectionsStore.selectorAlarmPage!.offset + connectionsStore.selectorAlarmPage!.limit)" />
+              </div>
               <ConnectionRhythmLane
-                v-if="connectionsStore.selectedUci && displaySettings.featureToggles.rhythmVisible"
-                :selected-uci="connectionsStore.selectedUci"
+                v-if="connectionsStore.selectorSelectedSeriesId && displaySettings.featureToggles?.rhythmVisible"
+                :selected-uci="connectionsStore.selectorSelectedSeriesId"
                 :arrival-times="arrivalTimes"
                 :time-range="chartTimeRange"
                 :affected-features="selectedAlarmAffectedFeatures"
-                :windows-visible="displaySettings.featureToggles.windowsVisible"
-                :forecast-visible="displaySettings.featureToggles.forecastVisible"
+                :windows-visible="displaySettings.featureToggles?.windowsVisible"
+                :forecast-visible="displaySettings.featureToggles?.forecastVisible"
               />
               <ConnectionFeaturePlotGrid
                 v-model:visible-features="boundVisibleFeatures"
@@ -94,7 +109,7 @@
                 v-model:show-envelope="boundShowEnvelope"
                 v-model:show-port-column="boundShowPortColumn"
                 v-model:sample-max-points="boundSampleMaxPoints"
-                :selected-uci="connectionsStore.selectedUci"
+                :selected-uci="connectionsStore.selectorSelectedSeriesId"
                 :all-timeseries="allTimeseries"
                 :feature-labels="featureLabels"
                 :default-features="timeseriesStore.defaultVisibleFeatures"
@@ -132,22 +147,29 @@
 </template>
 
 <script setup lang="ts">
-import type { Connection, FeatureTimeseries, FeatureName, AnomalyInterval, EnvelopeMode } from '~/types/golden-data'
+import type { FeatureTimeseries, FeatureName, AnomalyInterval, EnvelopeMode, Connection } from '~/types/golden-data'
+import type { AnomalyGroupItem } from '~/types/api'
 import { useConnectionsStore } from '~/stores/connectionsStore'
 import { useFrequencyStore } from '~/stores/frequencyStore'
 import { useTimeseriesStore } from '~/stores/timeseriesStore'
 import { useAlarmsStore } from '~/stores/alarmsStore'
-import { useAppStore } from '~/stores/appStore'
-import { useDevicesStore } from '~/stores/devicesStore'
 import { useDeviceLookup } from '~/composables/useDeviceLookup'
+import { useAppStore } from '~/stores/appStore'
 import { provideChatContext } from '~/composables/useChatContext'
 import { DOMAIN_ICONS } from '~/composables/useNavigation'
 import { buildConnectionsContribution, buildTimeseriesSummary } from '~/utils/chatContext'
 import { formatUci } from '~/utils/format'
-import { alarmFilteredConnections } from '~/utils/uci'
+import {
+  chatPort,
+  explicitAlarmGroupError,
+  mergeScopeGroups,
+  selectorAlarmScope,
+  selectorBadge,
+  selectorConnection,
+  selectorSort,
+} from '~/utils/selector-consumer'
 import { useDisplaySettings } from '~/composables/useDisplaySettings'
 import type { FeatureToggleDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
-import { getGroupsForSeries, getSelectedSeriesAlarmBadge } from '~/utils/alarm-badge'
 
 definePageMeta({
   title: 'Connections',
@@ -159,28 +181,37 @@ const connectionsStore = useConnectionsStore()
 const timeseriesStore = useTimeseriesStore()
 const frequencyStore = useFrequencyStore()
 const alarmsStore = useAlarmsStore()
-const devicesStore = useDevicesStore()
 const deviceLookup = useDeviceLookup()
+const initialDataLoading = ref(true)
 
 const selectedAlarmGroupId = ref<string | null>(null)
-const selectedAlarmAffectedFeatures = computed<string[]>(() => {
-  const group = alarmsStore.groups.find((item) => item.id === selectedAlarmGroupId.value)
-  return group
-    ? (alarmsStore.affectedFeaturesByGroup[group.id]?.bySeries[connectionsStore.selectedUci ?? '']?.features ?? [])
-    : []
+
+/**
+ * Exact explicit alarm group (selected or deep-linked) that may lie outside the
+ * first-50 list. Held page-locally so the shared Alarms pagination state is not
+ * touched; `explicitGroupError` is set when the exact read fails or 404s.
+ */
+const explicitGroup = ref<AnomalyGroupItem | null>(null)
+const explicitGroupError = ref<string | null>(null)
+let explicitGroupRequest = 0
+let explicitInflight: { id: string; window: unknown; request: number; promise: Promise<boolean> } | null = null
+let unmounted = false
+
+/** First producer summary of the selected group; port-collapse members may differ from the selected key. */
+const selectedAlarmSummary = computed(() => {
+  const evidence = connectionsStore.selectorAlarmPage?.items
+  if (!evidence || !selectedAlarmGroupId.value) return undefined
+  return evidence.find((item) => item.group_id === selectedAlarmGroupId.value)
 })
-const selectedAlarmRhythmAnomaly = computed<boolean>(() => {
-  const group = alarmsStore.groups.find((item) => item.id === selectedAlarmGroupId.value)
-  return group
-    ? (alarmsStore.affectedFeaturesByGroup[group.id]?.bySeries[connectionsStore.selectedUci ?? '']?.rhythmAnomaly ??
-        false)
-    : false
+const selectedAlarmAffectedFeatures = computed<string[]>(() => selectedAlarmSummary.value?.features ?? [])
+const selectedAlarmRhythmAnomaly = computed<boolean>(() => selectedAlarmSummary.value?.rhythm_anomaly ?? false)
+const selectedSeriesAlarmBadge = computed(() => selectorBadge(connectionsStore.selectorAlarmPage?.badge))
+const selectorConnections = computed(() => (connectionsStore.selectorPage?.items ?? []).map(selectorConnection))
+const selectedConnection = computed(() => {
+  const item = connectionsStore.selectorDetail?.item
+    ?? connectionsStore.selectorPage?.items.find((row) => row.series_id === connectionsStore.selectorSelectedSeriesId)
+  return item ? selectorConnection(item) : undefined
 })
-const selectedSeriesAlarmBadge = computed(() =>
-  getSelectedSeriesAlarmBadge(alarmsStore.groups, alarmsStore.affectedFeaturesByGroup, [
-    connectionsStore.selectedUci ?? '',
-  ]),
-)
 
 const FEATURE_LABELS: Record<string, string> = {
   packet_count: 'Packet Count',
@@ -215,13 +246,17 @@ const initialUci = computed(() => (route.query.uci as string) ?? '')
 const initialDeviceFilter = computed(() => (route.query.device as string) ?? '')
 const initialAlarmGroup = computed(() => (route.query.alarmGroup as string) ?? '')
 const initialAlarmUci = computed(() => (route.query.alarmUci as string) ?? '')
+if (initialUci.value) {
+  connectionsStore.selectConnection(initialUci.value)
+  connectionsStore.selectSelectorSeries(initialUci.value)
+}
 
 /**
  * Dropdown options for the alarm-filter select.
  */
 const alarmGroupOptions = computed(() => {
-  return alarmsStore.groups.map((g) => ({
-    label: g.primary_type,
+  return mergeScopeGroups(alarmsStore.groups, explicitGroup.value).map((g) => ({
+    label: Array.isArray(g.primary_type) ? g.primary_type.join(', ') : g.primary_type,
     value: g.id,
   }))
 })
@@ -244,49 +279,6 @@ const alarmGroupOptions = computed(() => {
  * avoid.  Both pages now agree: if an alarm group is in the queried
  * window, its connections render in the anomaly state.
  */
-const anomalousUcis = computed<Set<string>>(() => {
-  const ids = new Set<string>()
-  for (const group of alarmsStore.groups) {
-    for (const sid of group.series_ids) {
-      ids.add(sid)
-    }
-  }
-  return ids
-})
-
-/**
- * Whether a connection is alarmed, using the SAME derivation as the detail
- * badge (audit SUITE-047).
- *
- * The list previously tested direct `uci ∈ series_ids` membership while the
- * badge used `matchesPortCollapseSibling`, so the two could disagree.
- * Routing both through `getGroupsForSeries` means a red row always has a
- * badge, and a row without a badge is never red. The sibling matcher
- * short-circuits on equality, so every previously-red connection stays red.
- */
-function isAnomalous(uci: string): boolean {
-  if (anomalousUcis.value.has(uci)) return true
-  return getGroupsForSeries(alarmsStore.groups, [uci]).length > 0
-}
-
-/**
- * The connections list with state enriched from active alarm groups,
- * filtered by the selected alarm group's series_ids when one is active.
- *
- * Absence anomalies affect series that carry no live traffic in the current
- * window, so the affected UCI is absent from the live list. When
- * {@link ConnectionsState.showSilentProfiled} is off those series would
- * vanish from the table entirely; {@link alarmFilteredConnections}
- * materialises them as `silent` rows so the alarm story stays complete
- * regardless of the toggle (UI-174).
- */
-const filteredByAlarm = computed<Connection[]>(() => {
-  const group = selectedAlarmGroupId.value
-    ? alarmsStore.groups.find((g) => g.id === selectedAlarmGroupId.value)
-    : undefined
-  return alarmFilteredConnections(connectionsStore.selectableConnections, group?.series_ids ?? [], isAnomalous)
-})
-
 /**
  * Map feature labels with FeatureName type safety for the plot grid.
  */
@@ -384,8 +376,9 @@ const chartTimeRange = ref(appStore.freshApiTimeParams())
  * "source → destination · protocol" form the table already shows (UI-094).
  */
 const selectedConnectionLabel = computed<string | null>(() => {
-  const uci = connectionsStore.selectedUci
-  return uci ? formatUci(uci) : null
+  const uci = connectionsStore.selectorSelectedSeriesId
+  const row = selectedConnection.value
+  return row ? `${row.source} → ${row.destination} · ${row.protocol}` : uci ? formatUci(uci) : null
 })
 
 /**
@@ -474,21 +467,219 @@ const boundSampleMaxPoints = computed<number>({
  */
 const boundShowSilentProfiled = computed<boolean>({
   get: () => connectionsStore.showSilentProfiled,
-  set: (val: boolean) => connectionsStore.setShowSilentProfiled(val),
+  set: (val: boolean) => {
+    connectionsStore.setShowSilentProfiled(val)
+    void connectionsStore.setSelectorQuery({ include_silent_profiled: val }).then(() => {
+      if (connectionsStore.selectorSelectedSeriesId) return loadSelection()
+    })
+  },
+})
+
+/**
+ * Ensure the selected group is available for scoping.
+ *
+ * Groups inside the loaded first page need no request. Otherwise exactly one
+ * bounded read by ID is made and kept page-locally; the shared Alarms store
+ * state is never modified. Stale results (selection changed, newer request,
+ * window reload, unmount) are dropped and reported as non-authoritative. A 404
+ * or failed read leaves the group unresolved, so the scope fails closed
+ * instead of substituting other groups.
+ */
+async function ensureExplicitGroup(): Promise<boolean> {
+  const id = selectedAlarmGroupId.value
+  if (!id || alarmsStore.groups.some((group) => group.id === id)) {
+    explicitGroupRequest += 1
+    explicitInflight = null
+    explicitGroup.value = null
+    explicitGroupError.value = null
+    return true
+  }
+  if (explicitGroup.value?.id === id) {
+    explicitGroupError.value = null
+    return true
+  }
+  const windowAtStart = lastFetchParams.value
+  if (explicitInflight && explicitInflight.id === id && explicitInflight.window === windowAtStart) {
+    return explicitInflight.promise
+  }
+  const request = ++explicitGroupRequest
+  explicitGroup.value = null
+  explicitGroupError.value = null
+  const current = (): boolean => !unmounted
+    && request === explicitGroupRequest
+    && selectedAlarmGroupId.value === id
+    && lastFetchParams.value === windowAtStart
+  const promise = (async (): Promise<boolean> => {
+    try {
+      const group = await alarmsStore.fetchGroupById(id)
+      if (!current()) return false
+      explicitGroup.value = group
+      return true
+    } catch (error: unknown) {
+      if (!current()) return false
+      explicitGroupError.value = explicitAlarmGroupError(id, error)
+      return true
+    } finally {
+      if (explicitInflight?.request === request) explicitInflight = null
+    }
+  })()
+  explicitInflight = { id, window: windowAtStart, request, promise }
+  return promise
+}
+
+/** Alarm scope for the current selection; unresolved explicit selections fail closed. */
+function currentAlarmScope() {
+  return selectorAlarmScope(alarmsStore.groups, selectedAlarmGroupId.value, explicitGroup.value)
+}
+
+/**
+ * Apply an exact `alarmGroup` deep link once. The ID is selected whether or not it
+ * is inside the loaded first page; groups outside it are read lazily by exact ID.
+ */
+function applyExactDeepLink(): void {
+  if (deepLinkApplied.value || selectedAlarmGroupId.value || !initialAlarmGroup.value) return
+  selectedAlarmGroupId.value = initialAlarmGroup.value
+  deepLinkApplied.value = true
+}
+
+async function updateAlarmScope(): Promise<void> {
+  const requested = selectedAlarmGroupId.value
+  const authoritative = await ensureExplicitGroup()
+  if (!authoritative || unmounted || selectedAlarmGroupId.value !== requested) return
+  const patch = currentAlarmScope()
+  const changed = JSON.stringify(connectionsStore.selectorQuery.alarm_group_ids) !== JSON.stringify(patch.alarm_group_ids)
+    || connectionsStore.selectorQuery.alarm_group_id !== patch.alarm_group_id
+  if (changed) await connectionsStore.setSelectorQuery(patch)
+  if (!changed && connectionsStore.selectorSelectedSeriesId && connectionsStore.selectorDetail) {
+    await connectionsStore.loadSelectorAlarmPage(0, 100)
+  }
+}
+
+function loadAlarmPage(offset: number): void {
+  void connectionsStore.loadSelectorAlarmPage(offset, connectionsStore.selectorAlarmPage?.limit ?? 100)
+}
+
+function onSelectorQuery(query: { source_q?: string; destination_q?: string; protocol_q?: string }): void {
+  void connectionsStore.setSelectorQuery(query)
+}
+
+function onPageRequest(request: { offset: number; limit: number; sortBy?: string; descending?: boolean }): void {
+  const sort = selectorSort(request.sortBy, 'conn')
+  const direction = request.descending ? 'desc' : 'asc'
+  if (connectionsStore.selectorQuery.sort !== sort || connectionsStore.selectorQuery.direction !== direction) {
+    void connectionsStore.setSelectorQuery({ sort, direction }).then(() => connectionsStore.loadSelectorPage(0, request.limit))
+  } else {
+    void connectionsStore.loadSelectorPage(request.offset, request.limit)
+  }
+}
+
+async function loadSelectedPlots(): Promise<void> {
+  const seriesId = connectionsStore.selectorSelectedSeriesId
+  // No new request may start after the page is gone or once the selection was emptied.
+  if (!seriesId || unmounted) return
+  const { start, stop } = lastFetchParams.value
+  await Promise.allSettled([
+    timeseriesStore.fetchAllForUci(seriesId, start, stop),
+    frequencyStore.fetchProfile(seriesId),
+  ])
+  // A stale continuation must not clear a NEWER selection's charts; only an emptied selection clears.
+  if (connectionsStore.selectorSelectedSeriesId === null) {
+    timeseriesStore.plotData = {}
+    timeseriesStore.anomalyIntervals = []
+    frequencyStore.clear()
+  }
+}
+
+/** Bumped whenever the page changes or clears the selected key, so an in-flight load is never shared across selections. */
+let selectionEpoch = 0
+let selectionInflight: { key: string; promise: Promise<void> } | null = null
+
+/** Identical selection loads (same epoch, key, window and alarm scope) share one in-flight execution. */
+function loadSelection(): Promise<void> {
+  const selectedId = connectionsStore.selectorSelectedSeriesId
+  if (!selectedId || unmounted) return Promise.resolve()
+  const query = connectionsStore.selectorQuery
+  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null])
+  if (selectionInflight?.key === key) return selectionInflight.promise
+  const entry = { key, promise: runSelection(selectedId) }
+  selectionInflight = entry
+  const clear = (): void => {
+    if (selectionInflight === entry) selectionInflight = null
+  }
+  entry.promise.then(clear, clear)
+  return entry.promise
+}
+
+async function runSelection(selectedId: string): Promise<void> {
+  const windowAtStart = `${connectionsStore.selectorQuery.start}|${connectionsStore.selectorQuery.stop}`
+  // The store clears detail on selection/window change, so a matching cached detail is current for this window.
+  const detailCached = connectionsStore.selectorDetail?.item.series_id === selectedId && !connectionsStore.selectorDetailError
+  if (!detailCached) {
+    await connectionsStore.loadSelectorDetail()
+  } else if (
+    (!connectionsStore.selectorAlarmPage || connectionsStore.selectorAlarmPageError)
+    && !connectionsStore.selectorAlarmPageLoading
+  ) {
+    await connectionsStore.loadSelectorAlarmPage(0, 100)
+  }
+  if (
+    unmounted
+    || `${connectionsStore.selectorQuery.start}|${connectionsStore.selectorQuery.stop}` !== windowAtStart
+    || connectionsStore.selectorSelectedSeriesId !== selectedId
+    || connectionsStore.selectorDetailError
+    || connectionsStore.selectorDetail?.item.series_id !== selectedId
+  ) return
+  await loadSelectedPlots()
+}
+
+watch(selectedAlarmGroupId, () => {
+  if (!unmounted && !initialDataLoading.value) void updateAlarmScope()
+})
+
+watch(() => alarmsStore.groups, () => {
+  if (!unmounted && !initialDataLoading.value) void updateAlarmScope()
 })
 
 /**
  * Load initial data on mount: connections list and feature names.
  */
 async function loadInitialData(): Promise<void> {
+  initialDataLoading.value = true
   const { start, stop } = applyCurrentWindow()
   await Promise.allSettled([
-    connectionsStore.fetchConnections(start, stop),
-    connectionsStore.fetchProfiledUcis(),
     timeseriesStore.fetchFeatures(),
     alarmsStore.fetchGroups({}, { start, stop }),
-    devicesStore.fetchDevices(),
   ])
+  if (unmounted) return
+  applyExactDeepLink()
+  const authoritative = await ensureExplicitGroup()
+  if (unmounted) return
+  const query = {
+    start,
+    stop,
+    nonzero: true,
+    include_silent_profiled: connectionsStore.showSilentProfiled,
+    ...(initialUci.value ? { q: initialUci.value } : {}),
+    ...currentAlarmScope(),
+  }
+  const queryChanged = Object.entries(query).some(([key, value]) =>
+    JSON.stringify(connectionsStore.selectorQuery[key as keyof typeof connectionsStore.selectorQuery]) !== JSON.stringify(value),
+  )
+  await connectionsStore.setSelectorQuery(query)
+  if (unmounted) return
+  if (!queryChanged) await connectionsStore.refreshSelectorPage()
+  if (
+    !unmounted
+    && connectionsStore.selectorSelectedSeriesId
+    && !connectionsStore.selectorDetail
+    && !connectionsStore.selectorDetailError
+  ) {
+    await loadSelection()
+  }
+  if (unmounted) return
+  initialDataLoading.value = false
+  // The selection changed or the window moved while the exact group read was pending.
+  if (!authoritative) void updateAlarmScope()
 }
 
 /**
@@ -496,45 +687,49 @@ async function loadInitialData(): Promise<void> {
  */
 async function reload(): Promise<void> {
   await loadInitialData()
-  if (connectionsStore.selectedUci) {
-    const { start, stop } = applyCurrentWindow()
-    await Promise.allSettled([
-      timeseriesStore.fetchAllForUci(connectionsStore.selectedUci, start, stop),
-      frequencyStore.fetchProfile(connectionsStore.selectedUci),
-      // The alarm groups were just refetched for the new window, so the
-      // cached feature detail belongs to the previous one. Reload it for the
-      // still-selected connection, otherwise changing the time range leaves
-      // a red row with an empty detail pane — the reported symptom
-      // (audit SUITE-047).
-      alarmsStore.loadAffectedFeaturesForSeries([connectionsStore.selectedUci]),
-    ])
-  }
+  if (!unmounted && connectionsStore.selectorSelectedSeriesId) await loadSelection()
+}
+
+function retryReads(): void {
+  if (explicitGroupError.value) void updateAlarmScope()
+  else if (connectionsStore.selectorPageError) void connectionsStore.refreshSelectorPage()
+  else if (connectionsStore.selectorAlarmPageError) {
+    void connectionsStore.loadSelectorAlarmPage(connectionsStore.selectorAlarmPage?.offset ?? 0, connectionsStore.selectorAlarmPage?.limit ?? 100)
+  } else if (connectionsStore.selectorDetailError && connectionsStore.selectorSelectedSeriesId) void loadSelection()
+  else void reload()
 }
 
 /**
  * Dismiss errors from both stores.
  */
 function dismissError(): void {
-  connectionsStore.error = null
+  explicitGroupError.value = null
+  connectionsStore.selectorPageError = null
+  connectionsStore.selectorDetailError = null
+  connectionsStore.selectorAlarmPageError = null
   timeseriesStore.error = null
 }
 
 /**
  * Handle connection selection from the table.
  */
-function onConnectionSelect(connection: Connection | null): void {
+async function onConnectionSelect(connection: Connection | null): Promise<void> {
   if (connection) {
+    const previousId = connectionsStore.selectorSelectedSeriesId
     connectionsStore.selectConnection(connection.uci)
-    const { start, stop } = applyCurrentWindow()
-    timeseriesStore.fetchAllForUci(connection.uci, start, stop)
-    frequencyStore.fetchProfile(connection.uci)
-    // Without this the violation badge and the per-feature highlights stay
-    // empty for a connection the list already marks red: nothing else
-    // populates affectedFeaturesByGroup when a *series* (rather than an
-    // alarm group) is selected (audit SUITE-047).
-    alarmsStore.loadAffectedFeaturesForSeries([connection.uci])
+    connectionsStore.selectSelectorSeries(connection.uci)
+    // Same-ID click keeps cached detail, alarms and charts; only a real selection change clears them.
+    if (previousId !== connection.uci) {
+      selectionEpoch += 1
+      timeseriesStore.plotData = {}
+      timeseriesStore.anomalyIntervals = []
+      frequencyStore.clear()
+    }
+    await loadSelection()
   } else {
+    selectionEpoch += 1
     connectionsStore.selectConnection(null)
+    connectionsStore.selectSelectorSeries(null)
     timeseriesStore.plotData = {}
     timeseriesStore.anomalyIntervals = []
     frequencyStore.clear()
@@ -547,10 +742,10 @@ function onConnectionSelect(connection: Connection | null): void {
  * window so the operator immediately sees the active-port data.
  */
 function onSiblingJump(uci: string): void {
+  if (connectionsStore.selectorSelectedSeriesId !== uci) selectionEpoch += 1
   connectionsStore.selectConnection(uci)
-  const { start, stop } = applyCurrentWindow()
-  timeseriesStore.fetchAllForUci(uci, start, stop)
-  frequencyStore.fetchProfile(uci)
+  connectionsStore.selectSelectorSeries(uci)
+  void loadSelection()
 }
 
 /**
@@ -559,17 +754,23 @@ function onSiblingJump(uci: string): void {
  */
 async function softReload(): Promise<void> {
   const { start, stop } = applyCurrentWindow()
-  await Promise.allSettled([
-    connectionsStore.fetchConnections(start, stop),
-    connectionsStore.fetchProfiledUcis(),
-    alarmsStore.fetchGroups({}, { start, stop }),
-  ])
-  if (connectionsStore.selectedUci) {
-    await Promise.allSettled([
-      timeseriesStore.fetchAllForUci(connectionsStore.selectedUci, start, stop),
-      frequencyStore.fetchProfile(connectionsStore.selectedUci),
-    ])
+  await alarmsStore.fetchGroups({}, { start, stop })
+  if (unmounted) return
+  await ensureExplicitGroup()
+  if (unmounted) return
+  const patch = {
+    start,
+    stop,
+    include_silent_profiled: connectionsStore.showSilentProfiled,
+    ...currentAlarmScope(),
   }
+  const changed = Object.entries(patch).some(([key, value]) =>
+    JSON.stringify(connectionsStore.selectorQuery[key as keyof typeof connectionsStore.selectorQuery]) !== JSON.stringify(value),
+  )
+  await connectionsStore.setSelectorQuery(patch)
+  if (unmounted) return
+  if (!changed) await connectionsStore.refreshSelectorPage()
+  if (!unmounted && connectionsStore.selectorSelectedSeriesId) await loadSelection()
 }
 
 /**
@@ -584,23 +785,8 @@ function onTimeUpdate(): void {
  * alarm groups so the table's status column reflects the current state.
  */
 async function pollLiveData(): Promise<void> {
-  const { start, stop } = applyCurrentWindow()
-
-  alarmsStore.fetchGroups({}, { start, stop })
-  connectionsStore.fetchConnections(start, stop)
-  // Only polled while the silent rows are actually on screen — the profile
-  // list is window-independent, so refreshing it every live tick would be a
-  // recurring query for a list nobody is looking at.
-  if (connectionsStore.showSilentProfiled) {
-    connectionsStore.fetchProfiledUcis()
-  }
-
-  if (!connectionsStore.selectedUci) return
   if (timeseriesStore.isLoading) return
-  await Promise.allSettled([
-    timeseriesStore.fetchAllForUci(connectionsStore.selectedUci, start, stop),
-    frequencyStore.fetchProfile(connectionsStore.selectedUci),
-  ])
+  await softReload()
 }
 
 const liveEnabled = computed(() => appStore.liveMode)
@@ -615,6 +801,7 @@ watch(
     softReload()
   },
 )
+
 
 /**
  * Pre-set the alarm filter dropdown when navigating from another page.
@@ -649,6 +836,9 @@ watch(
         deepLinkApplied.value = true
         return
       }
+      // Exact group outside the loaded first page: select it; it is read lazily by ID.
+      applyExactDeepLink()
+      return
     }
 
     if (initialAlarmUci.value) {
@@ -691,53 +881,50 @@ onMounted(() => {
  * gone.
  */
 onUnmounted(() => {
+  unmounted = true
   frequencyStore.clear()
 })
 
 provideChatContext(() => {
-  const conns = filteredByAlarm.value
-  const sel = connectionsStore.selectedConnection
-
   const pktData = timeseriesStore.plotData['packet_count']
   const volData = timeseriesStore.plotData['total_volume']
   const selectedPackets = pktData ? pktData.reduce((s, p) => s + (p.value ?? 0), 0) : null
   const selectedBytes = volData ? volData.reduce((s, p) => s + (p.value ?? 0), 0) : null
 
   const contrib = buildConnectionsContribution({
-    connections: conns.map((c) => ({
+    connections: selectorConnections.value.map((c) => ({
       uci: c.uci,
       source: c.source,
       destination: c.destination,
       protocol: c.protocol,
-      port: c.port,
+      port: chatPort(c.port),
       isWildcard: c.isWildcard,
       memberCount: c.memberCount ?? null,
     })),
-    selectedConnection: sel
+    selectedConnection: selectedConnection.value
       ? {
-          uci: sel.uci,
-          source: sel.source,
-          destination: sel.destination,
-          protocol: sel.protocol,
-          port: sel.port,
-          isWildcard: sel.isWildcard,
-          memberCount: sel.memberCount ?? null,
+          uci: selectedConnection.value.uci,
+          source: selectedConnection.value.source,
+          destination: selectedConnection.value.destination,
+          protocol: selectedConnection.value.protocol,
+          port: chatPort(selectedConnection.value.port),
+          isWildcard: selectedConnection.value.isWildcard,
+          memberCount: selectedConnection.value.memberCount ?? null,
         }
       : null,
     selectedPackets,
     selectedBytes,
     filters: {
       alarm_group_id: selectedAlarmGroupId.value ?? null,
-      device_filter: initialDeviceFilter.value || null,
       uci_query: initialUci.value || null,
       show_port_column: connectionsStore.showPortColumn,
     },
-    totalConnections: connectionsStore.connectionCount,
+    totalConnections: connectionsStore.selectorPage?.total ?? 0,
   })
 
-  if (sel) {
+  if (connectionsStore.selectorSelectedSeriesId) {
     const summaryTable = buildTimeseriesSummary({
-      seriesId: sel.uci,
+      seriesId: connectionsStore.selectorSelectedSeriesId,
       plotData: timeseriesStore.visiblePlotData,
       featureLabels: FEATURE_LABELS,
     })

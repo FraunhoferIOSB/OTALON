@@ -193,6 +193,30 @@ def _validate_identifier(name: str) -> str:
     return name
 
 
+class SelectorDistinctPage:
+    """Bounded selector identities and the total from their full eligible population."""
+
+    items: List[str]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+    def __init__(
+        self,
+        items: List[str],
+        total: int,
+        limit: int,
+        offset: int,
+        has_more: bool,
+    ) -> None:
+        self.items = items
+        self.total = total
+        self.limit = limit
+        self.offset = offset
+        self.has_more = has_more
+
+
 def _align_bucket_boundaries(start: str, stop: str, bucket_seconds: int) -> tuple[str, str]:
     """Align start/stop timestamps to DATE_BIN bucket boundaries.
 
@@ -262,6 +286,171 @@ class InfluxRepository:
         url = f"http://{host}:{port}" if not host.startswith("http") else f"{host}:{port}"
         self._client = InfluxDBClient3(host=url, token=token, database=database)  # type: ignore[no-untyped-call]
         logger.debug("InfluxRepository initialized for {}:{}/{}", host, port, database)
+
+    def query_selector_distinct_page(
+        self,
+        *,
+        measurement: str,
+        id_tag: str,
+        start: str,
+        stop: str,
+        nonzero: bool = False,
+        fields: Optional[List[str]] = None,
+        limit: int = 50,
+        offset: int = 0,
+        direction: str = "asc",
+        q: Optional[str] = None,
+        allowed_ids: Optional[List[str]] = None,
+        excluded_ids: Optional[List[str]] = None,
+        exclude_multicast_mac: bool = False,
+    ) -> SelectorDistinctPage:
+        """Return a database-paged normalized ID set and its exact total.
+
+        The single statement counts and pages the same filtered population. It
+        parses at most ``limit`` identities plus the joined total row and lets
+        query and result errors propagate to the caller.
+        """
+        from datetime import datetime
+
+        from otalon_api.domain.netcap.models import ALL_FEATURES, MAC_FEATURES, PROTO_FEATURES
+        from otalon_api.domain.time.time_policy import ui_to_influx_query_range
+
+        source_allowlists = {
+            ("network_metrics", "uci"): frozenset(ALL_FEATURES),
+            ("mac_traffic", "mac_address"): frozenset(MAC_FEATURES),
+            ("proto_traffic", "protocol"): frozenset(PROTO_FEATURES),
+        }
+        if not isinstance(measurement, str) or not isinstance(id_tag, str):
+            raise ValueError("measurement and identity tag must be strings")
+        if (measurement, id_tag) not in source_allowlists:
+            raise ValueError("Unsupported selector measurement and identity tag")
+        _validate_identifier(measurement)
+        _validate_identifier(id_tag)
+        if not isinstance(start, str) or not isinstance(stop, str):
+            raise ValueError("start and stop must be ISO timestamp strings")
+        try:
+            start_value = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            stop_value = datetime.fromisoformat(stop.replace("Z", "+00:00"))
+            start_sql, stop_sql = ui_to_influx_query_range(start_value, stop_value)
+            start_timestamp = pd.Timestamp(start_sql)
+            stop_timestamp = pd.Timestamp(stop_sql)
+            if pd.isna(start_timestamp) or pd.isna(stop_timestamp) or start_timestamp >= stop_timestamp:
+                raise ValueError("Invalid selector time range")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid selector time range") from exc
+        if type(limit) is not int or not 1 <= limit <= 250:
+            raise ValueError("limit must be between 1 and 250")
+        if type(offset) is not int or not 0 <= offset <= 9_223_372_036_854_775_807:
+            raise ValueError("offset must be a nonnegative SQL integer")
+        if not isinstance(direction, str) or direction not in {"asc", "desc"}:
+            raise ValueError("direction must be 'asc' or 'desc'")
+        if not isinstance(nonzero, bool):
+            raise ValueError("nonzero must be boolean")
+        if fields is not None and not isinstance(fields, list):
+            raise ValueError("fields must be a list of feature names")
+        if allowed_ids is not None and not isinstance(allowed_ids, list):
+            raise ValueError("allowed_ids must be a list of identities")
+        if excluded_ids is not None and not isinstance(excluded_ids, list):
+            raise ValueError("excluded_ids must be a list of identities")
+        selected_fields = list(fields or [])
+        if len(selected_fields) > 32 or any(
+            not isinstance(field, str) or field not in source_allowlists[(measurement, id_tag)]
+            for field in selected_fields
+        ):
+            raise ValueError("Unsupported selector feature field")
+        selected_fields = list(dict.fromkeys(selected_fields))
+        if q is not None and (not isinstance(q, str) or len(q) > 200):
+            raise ValueError("q must be a string of at most 200 characters")
+        if not isinstance(exclude_multicast_mac, bool):
+            raise ValueError("exclude_multicast_mac must be boolean")
+        if exclude_multicast_mac and (measurement, id_tag) != ("mac_traffic", "mac_address"):
+            raise ValueError("exclude_multicast_mac is only valid for mac_traffic/mac_address")
+
+        def normalize_filter_ids(values: Optional[List[str]], name: str) -> Optional[List[str]]:
+            if values is None:
+                return None
+            normalized: List[str] = []
+            for value in values:
+                if not isinstance(value, str) or len(value) > 512:
+                    raise ValueError(f"{name} values must be strings of at most 512 characters")
+                clean_value = value.strip()
+                if clean_value:
+                    normalized.append(clean_value)
+            return list(dict.fromkeys(normalized))
+
+        normalized_allowed = normalize_filter_ids(allowed_ids, "allowed_ids")
+        normalized_excluded = normalize_filter_ids(excluded_ids, "excluded_ids")
+        quoted_measurement = f'"{measurement}"'
+        quoted_tag = f'"{id_tag}"'
+        time_filter = f"time >= {_sql_quote(start_sql)} AND time <= {_sql_quote(stop_sql)}"
+        active_nonzero = bool(nonzero and selected_fields)
+
+        if active_nonzero:
+            field_sums = [
+                f'COALESCE(SUM("{_validate_identifier(field)}"), 0) AS "{field}_sum"' for field in selected_fields
+            ]
+            total_expr = " + ".join(f'COALESCE("{field}_sum", 0)' for field in selected_fields)
+            ctes = (
+                f"WITH aggregated AS (SELECT {quoted_tag} AS original_id, "
+                f"{', '.join(field_sums)} FROM {quoted_measurement} WHERE {time_filter} "
+                f"AND {quoted_tag} IS NOT NULL GROUP BY {quoted_tag}), "
+                f"normalized AS (SELECT DISTINCT TRIM(CAST(original_id AS VARCHAR)) AS series_id "
+                f"FROM aggregated WHERE ({total_expr}) > 0)"
+            )
+        else:
+            ctes = (
+                f"WITH normalized AS (SELECT DISTINCT TRIM(CAST({quoted_tag} AS VARCHAR)) AS series_id "
+                f"FROM {quoted_measurement} WHERE {time_filter} AND {quoted_tag} IS NOT NULL)"
+            )
+
+        predicates = ["series_id <> ''"]
+        if q:
+            predicates.append(f"POSITION(LOWER({_sql_quote(q)}) IN LOWER(series_id)) > 0")
+        if normalized_allowed is not None:
+            if normalized_allowed:
+                quoted_allowed = ", ".join(_sql_quote(value) for value in normalized_allowed)
+                predicates.append(f"series_id IN ({quoted_allowed})")
+            else:
+                predicates.append("FALSE")
+        if normalized_excluded:
+            quoted_excluded = ", ".join(_sql_quote(value) for value in normalized_excluded)
+            predicates.append(f"series_id NOT IN ({quoted_excluded})")
+        if exclude_multicast_mac:
+            clean_mac = "regexp_replace(lower(series_id), '[^a-f0-9]', '', 'g')"
+            predicates.append(
+                f"NOT (({clean_mac}) = 'ffffffffffff' "
+                f"OR regexp_like({clean_mac}, '^([a-f0-9][13579bdf]|[13579bdf]$)'))"
+            )
+        eligible = ", eligible AS (SELECT series_id FROM normalized WHERE " + " AND ".join(predicates) + ")"
+        query = (
+            f"{ctes}{eligible}, counted AS (SELECT COUNT(*) AS total FROM eligible), "
+            f"paged AS (SELECT series_id FROM eligible ORDER BY series_id {direction.upper()} "
+            f"LIMIT {limit} OFFSET {offset}) "
+            "SELECT counted.total, paged.series_id FROM counted LEFT JOIN paged ON TRUE "
+            f"ORDER BY paged.series_id {direction.upper()}"
+        )
+        result = self._client.query(query, database=self.database)
+        frame = result.to_pandas() if hasattr(result, "to_pandas") else pd.DataFrame()
+        if frame is None or "total" not in frame.columns or "series_id" not in frame.columns or frame.empty:
+            raise ValueError("Selector page query returned an invalid joined result")
+        total_value = frame.iloc[0]["total"]
+        if pd.isna(total_value) or int(total_value) != total_value or int(total_value) < 0:
+            raise ValueError("Selector page query returned an invalid total")
+        total = int(total_value)
+        items: List[str] = []
+        for value in frame["series_id"].head(limit).tolist():
+            if pd.isna(value):
+                continue
+            identity = str(value).strip()
+            if identity:
+                items.append(identity)
+        return SelectorDistinctPage(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=offset + len(items) < total,
+        )
 
     async def health_check(self) -> bool:
         """Check whether the InfluxDB connection is alive.

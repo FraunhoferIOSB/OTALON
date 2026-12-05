@@ -7,6 +7,17 @@
 import { defineStore } from 'pinia'
 
 import type { SourceIdsResponse } from '~/types/api'
+import {
+  createSelectorPageState,
+  loadSelectorAlarmPage,
+  loadSelectorDetail,
+  loadSelectorPage,
+  refreshSelectorPage,
+  selectSelectorSeries,
+  setSelectorQuery,
+  type SelectorPageState,
+  type SelectorQueryPatch,
+} from '~/utils/selector-page-state'
 
 /**
  * A MAC source item enriched with optional device metadata.
@@ -41,7 +52,8 @@ function extractErrorMessage(error: unknown): string {
 }
 
 export const useMacSourcesStore = defineStore('macSources', {
-  state: (): MacSourcesState => ({
+  state: (): MacSourcesState & SelectorPageState => ({
+    ...createSelectorPageState('mac_traffic'),
     macs: [],
     selectedMac: null,
     isLoading: false,
@@ -133,6 +145,36 @@ export const useMacSourcesStore = defineStore('macSources', {
      */
     selectMac(mac: string | null): void {
       this.selectedMac = mac
+    },
+
+    /** Load or replace the bounded selector page using the current query. */
+    loadSelectorPage(offset?: number, limit?: number): Promise<void> {
+      return loadSelectorPage(this, offset, limit)
+    },
+
+    /** Change bounded selector filters; population changes reset to offset zero. */
+    setSelectorQuery(patch: SelectorQueryPatch): Promise<void> {
+      return setSelectorQuery(this, patch)
+    },
+
+    /** Select an exact ID independently of the current page without fetching. */
+    selectSelectorSeries(seriesId: string | null): void {
+      selectSelectorSeries(this, seriesId)
+    },
+
+    /** Explicitly load the selected exact detail and then its first alarm page. */
+    loadSelectorDetail(): Promise<void> {
+      return loadSelectorDetail(this)
+    },
+
+    /** Load a bounded selected-alarm page, retaining the producer aggregate badge. */
+    loadSelectorAlarmPage(offset?: number, limit?: number): Promise<void> {
+      return loadSelectorAlarmPage(this, offset, limit)
+    },
+
+    /** Refresh the current page without resetting its offset or selection. */
+    refreshSelectorPage(): Promise<void> {
+      return refreshSelectorPage(this)
     },
   },
 })

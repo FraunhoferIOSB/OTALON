@@ -567,6 +567,102 @@ export interface PassiveSeederStatus {
 }
 
 // =============================================================================
+// Bounded Bound Review (E1)
+// =============================================================================
+
+export type BoundReviewModule = 'conn' | 'mac_traffic' | 'proto_traffic'
+export type BoundReviewState = 'NoBounds' | 'BoundViolation' | 'OK'
+export type BoundReviewSort = 'state' | 'module' | 'series_id' | 'event_count' | 'latest_event_ts'
+export type BoundReviewDirection = 'asc' | 'desc'
+export type BoundReviewPageSize = 25 | 50 | 100 | 250
+
+export interface BoundReviewQuery {
+  module?: BoundReviewModule
+  /** Repeated query-string values. Omitted means all; [] is an explicit empty selection. */
+  states?: BoundReviewState[]
+  from?: string
+  to?: string
+  since?: string
+  q?: string
+  sort?: BoundReviewSort
+  direction?: BoundReviewDirection
+  limit?: BoundReviewPageSize
+  offset?: number
+}
+
+export interface BoundReviewSeriesSummary {
+  module: BoundReviewModule
+  series_id: string
+  series_display: string | null
+  state: BoundReviewState
+  has_bounds: boolean
+  violation_count: number
+  nobounds_count: number
+  latest_event_ts: string | null
+  latest_event_type: string | null
+  affected_features: string[]
+  last_trained_at: string | null
+  ok: boolean
+}
+
+export interface BoundReviewPage<T> {
+  items: T[]
+  total: number
+  limit: number
+  offset: number
+  has_more: boolean
+}
+
+export type BoundReviewSeriesPage = BoundReviewPage<BoundReviewSeriesSummary>
+
+export interface BoundReviewGroupSummary {
+  module: BoundReviewModule
+  state: BoundReviewState
+  series_count: number
+  event_count: number
+  nobounds_count: number
+  latest_event_ts: string | null
+}
+
+export type BoundReviewGroupsPage = BoundReviewPage<BoundReviewGroupSummary>
+
+export interface BoundReviewGlobalSummary {
+  total: number
+  state_counts: Record<BoundReviewState, number>
+  event_count: number
+  nobounds_count: number
+}
+
+export interface BoundReviewSeriesDetail {
+  item: BoundReviewSeriesSummary
+  available_features: string[]
+  current_bounds: Record<string, Record<string, unknown>>
+  feature_event_counts: Record<string, number>
+}
+
+export interface BoundReviewEvent {
+  event_id: string
+  ts: string
+  type: 'NoBounds' | 'BoundViolation'
+  features: string[]
+}
+
+export interface BoundReviewEventsPage {
+  items: BoundReviewEvent[]
+  total: number
+  limit: number
+  offset: number
+  has_more: boolean
+  module: BoundReviewModule
+  series_id: string
+}
+
+export interface BoundReviewSelection {
+  module: BoundReviewModule
+  series_id: string
+}
+
+// =============================================================================
 // Operations Jobs & Change Audit (UI-075 Wave B)
 // =============================================================================
 
@@ -906,6 +1002,131 @@ export interface SourceTimeseriesResponse {
   bucket_seconds: number | null
   row_count: number
   data: Record<string, unknown>[]
+}
+
+// =============================================================================
+// Bounded Source Selectors (E4)
+// =============================================================================
+
+export type SelectorSource = 'conn' | 'mac_traffic' | 'proto_traffic'
+export type SelectorState = 'normal' | 'anomaly'
+export type SelectorPresence = 'live' | 'silent'
+export type SelectorWorkScope = 'database_page' | 'global_grouping_scan' | 'global_metadata_scan'
+export type SelectorSort =
+  | 'identity'
+  | 'state'
+  | 'source'
+  | 'destination'
+  | 'protocol'
+  | 'port'
+  | 'name'
+  | 'ip'
+
+export interface SelectorItem {
+  module: SelectorSource
+  series_id: string
+  timeseries_id: string | null
+  series_display: string | null
+  display_label: string
+  presence: SelectorPresence
+  profiled: boolean
+  has_frequency_profile: boolean
+  state: SelectorState
+  is_wildcard: boolean
+  member_count: number
+  collapsed_port_count: number | null
+  rule_trained: boolean
+  source_ip: string | null
+  source_mac: string | null
+  destination_ip: string | null
+  destination_mac: string | null
+  source_label: string | null
+  destination_label: string | null
+  protocol: string | null
+  port: string | null
+  name: string | null
+  ip: string | null
+}
+
+export interface SelectorPageQuery {
+  source: SelectorSource
+  start: string
+  stop: string
+  nonzero: boolean
+  fields: string[]
+  q?: string
+  source_q?: string
+  destination_q?: string
+  protocol_q?: string
+  alarm_group_id?: string
+  /** Omitted uses the producer's loaded first-50 scope; [] is explicit empty scope. */
+  alarm_group_ids?: string[]
+  include_silent_profiled: boolean
+  state?: SelectorState
+  sort: SelectorSort
+  direction: 'asc' | 'desc'
+  limit: number
+  offset: number
+}
+
+export interface SelectorDetailQuery {
+  source: SelectorSource
+  series_id: string
+  start: string
+  stop: string
+}
+
+export interface SelectorAlarmPageQuery extends SelectorDetailQuery {
+  /** Omitted uses the producer's loaded first-50 scope; [] is explicit empty scope. */
+  alarm_group_ids?: string[]
+  limit: number
+  offset: number
+}
+
+export interface SelectorPageResponse {
+  items: SelectorItem[]
+  total: number
+  limit: number
+  offset: number
+  has_more: boolean
+  source: SelectorSource
+  start: string
+  stop: string
+  silent_profiled_total: number
+  work_scope: SelectorWorkScope
+}
+
+export type SelectorAlarmState = 'NoBounds' | 'BoundViolation'
+
+export interface SelectedAlarmSummary {
+  group_id: string
+  module: string
+  start_timestamp: string
+  end_timestamp: string | null
+  primary_type: string
+  matching_series_id: string
+  features: string[]
+  state: SelectorAlarmState | null
+  rhythm_anomaly: boolean
+}
+
+export interface SelectorAlarmBadge {
+  features: string[]
+  state: SelectorAlarmState | null
+}
+
+export interface SelectorAlarmPageResponse {
+  items: SelectedAlarmSummary[]
+  total: number
+  limit: number
+  offset: number
+  has_more: boolean
+  badge: SelectorAlarmBadge
+}
+
+export interface SelectorDetailResponse {
+  item: SelectorItem
+  work_scope: SelectorWorkScope
 }
 
 // =============================================================================

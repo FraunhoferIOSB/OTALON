@@ -54,6 +54,7 @@ from otalon_api.services.pcap_import_service import PcapImportConfig, PcapImport
 from otalon_api.services.pcap_import_worker_client import PcapImportWorkerClient
 from otalon_api.services.pcap_upload_service import PcapUploadService
 from otalon_api.services.runtime_retrain_service import RuntimeRetrainService
+from otalon_api.services.selector_service import SelectorService
 from otalon_api.services.source_timeseries_service import SourceTimeseriesService
 from otalon_api.services.timeseries_service import TimeseriesService
 from otalon_api.services.topology_service import TopologyService
@@ -312,6 +313,17 @@ def get_bounds_service(
     """
     agg_service = NetcapAggregationService(influx_repo, settings, port_collapse_repo)
     return BoundsService(influx_repo, postgres_repo, settings, agg_service, proto_resolver)
+
+
+def get_selector_service(
+    influx_repo: InfluxRepository = Depends(get_influx_repo),
+    postgres_repo: PostgresRepository = Depends(get_postgres_repo),
+    settings: Settings = Depends(get_settings),
+    aggregation_service: NetcapAggregationService = Depends(get_aggregation_service),
+    proto_resolver: ProtoHashResolver = Depends(get_proto_hash_resolver),
+) -> SelectorService:
+    """Build a request-local SelectorService from the already resolved dependencies."""
+    return SelectorService(influx_repo, postgres_repo, settings, aggregation_service, proto_resolver)
 
 
 def get_anomaly_service(

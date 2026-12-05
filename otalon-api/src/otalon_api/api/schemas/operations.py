@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from math import isfinite
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -376,6 +376,139 @@ class BoundReviewResponse(BaseModel):
 
     items: list[BoundReviewItem]
     total: int
+
+
+BoundSeriesState = Literal["NoBounds", "BoundViolation", "OK"]
+BoundSeriesModule = Literal["conn", "mac_traffic", "proto_traffic"]
+BoundSeriesSort = Literal["state", "module", "series_id", "event_count", "latest_event_ts"]
+BoundSeriesDirection = Literal["asc", "desc"]
+PageItemT = TypeVar("PageItemT")
+
+
+class Page(BaseModel, Generic[PageItemT]):
+    """A server-paged result with population-wide count metadata."""
+
+    items: list[PageItemT]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=250)
+    offset: int = Field(ge=0)
+    has_more: bool
+
+    @model_validator(mode="after")
+    def validate_has_more(self) -> "Page[PageItemT]":
+        """Keep page metadata consistent with the returned item count."""
+        if self.has_more != (self.offset + len(self.items) < self.total):
+            raise ValueError("has_more must reflect offset, item count, and total")
+        return self
+
+
+class BoundSeriesSummary(BaseModel):
+    """Compact one-series Bound Review row, without envelope or event history."""
+
+    module: BoundSeriesModule
+    series_id: str = Field(min_length=1, max_length=MAX_SERIES_ID_LENGTH)
+    series_display: str | None = None
+    state: BoundSeriesState
+    has_bounds: bool
+    violation_count: int = Field(ge=0)
+    nobounds_count: int = Field(ge=0)
+    latest_event_ts: datetime | None = None
+    latest_event_type: str | None = None
+    affected_features: list[str] = Field(default_factory=list)
+    last_trained_at: datetime | None = None
+    ok: bool
+
+    @model_validator(mode="after")
+    def validate_state_counts(self) -> "BoundSeriesSummary":
+        """Keep the explicit state aligned with its public count flags."""
+        if self.state == "NoBounds" and (self.has_bounds or self.violation_count != self.nobounds_count or self.ok):
+            raise ValueError("NoBounds summary flags and counts are inconsistent")
+        if self.state == "BoundViolation" and (not self.has_bounds or self.violation_count <= 0 or self.ok):
+            raise ValueError("BoundViolation summary flags and counts are inconsistent")
+        if self.state == "OK" and (not self.has_bounds or self.violation_count != 0 or not self.ok):
+            raise ValueError("OK summary flags and counts are inconsistent")
+        return self
+
+
+class BoundGroupSummary(BaseModel):
+    """Population-wide aggregate for one module and review state."""
+
+    module: BoundSeriesModule
+    state: BoundSeriesState
+    series_count: int = Field(ge=1)
+    event_count: int = Field(ge=0)
+    nobounds_count: int = Field(ge=0)
+    latest_event_ts: datetime | None = None
+
+
+class BoundEvent(BaseModel):
+    """One real anomaly start event returned by the bounded events route."""
+
+    event_id: str
+    ts: datetime
+    type: Literal["NoBounds", "BoundViolation"]
+    features: list[str] = Field(default_factory=list)
+
+
+class BoundSeriesSummaryResponse(Page[BoundSeriesSummary]):
+    """Typed compact series page."""
+
+
+class BoundGroupsResponse(Page[BoundGroupSummary]):
+    """Typed module/state group page."""
+
+
+class BoundReviewSummary(BaseModel):
+    """Global Bound Review cards, independent of selected states."""
+
+    total: int = Field(ge=0)
+    state_counts: dict[BoundSeriesState, int]
+    event_count: int = Field(ge=0)
+    nobounds_count: int = Field(ge=0)
+
+    @field_validator("state_counts")
+    @classmethod
+    def validate_state_counts(cls, value: dict[str, int]) -> dict[str, int]:
+        """Require all review states and nonnegative aggregate counts."""
+        required = {"NoBounds", "BoundViolation", "OK"}
+        if set(value) != required or any(count < 0 for count in value.values()):
+            raise ValueError("state_counts must include nonnegative counts for all states")
+        return value
+
+    @model_validator(mode="after")
+    def validate_totals(self) -> "BoundReviewSummary":
+        """Require state and event cards to agree with their population totals."""
+        if sum(self.state_counts.values()) != self.total or self.nobounds_count > self.event_count:
+            raise ValueError("Bound Review summary totals are inconsistent")
+        return self
+
+
+class BoundSeriesDetail(BaseModel):
+    """Exact-key summary plus its complete feature envelope and counts."""
+
+    item: BoundSeriesSummary
+    available_features: list[str]
+    current_bounds: dict[str, dict[str, Any]]
+    feature_event_counts: dict[str, int]
+
+
+class BoundEventsResponse(BaseModel):
+    """Exact-key event page carrying its requested identity."""
+
+    items: list[BoundEvent]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=500)
+    offset: int = Field(ge=0)
+    has_more: bool
+    module: BoundSeriesModule
+    series_id: str = Field(min_length=1, max_length=MAX_SERIES_ID_LENGTH)
+
+    @model_validator(mode="after")
+    def validate_has_more(self) -> "BoundEventsResponse":
+        """Keep event page metadata consistent with its result set."""
+        if self.has_more != (self.offset + len(self.items) < self.total):
+            raise ValueError("has_more must reflect offset, item count, and total")
+        return self
 
 
 class BoundSuggestionRequest(BaseModel):

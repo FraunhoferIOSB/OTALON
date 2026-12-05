@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import unquote
@@ -26,10 +26,19 @@ from otalon_api.api.schemas.operations import (
     AuditListItem,
     AuditListResponse,
     BackupRequest,
+    BoundEventsResponse,
+    BoundGroupsResponse,
     BoundReviewResponse,
+    BoundReviewSummary,
     BoundsCorrectionApplyRequest,
     BoundsCorrectionPreviewRequest,
     BoundsCorrectionRequest,
+    BoundSeriesDetail,
+    BoundSeriesDirection,
+    BoundSeriesModule,
+    BoundSeriesSort,
+    BoundSeriesState,
+    BoundSeriesSummary,
     BoundSuggestionRequest,
     BoundSuggestionResponse,
     CaptureStatus,
@@ -41,6 +50,7 @@ from otalon_api.api.schemas.operations import (
     JobDetail,
     JobListItem,
     JobsListResponse,
+    Page,
     PassiveDiscoveryStatus,
     PipelineDetection,
     PipelineInflux,
@@ -614,6 +624,175 @@ async def review_bounds(
         raise HTTPException(status_code=400, detail="from must be before to")
     items = await asyncio.to_thread(service.bounds, module, state, window_start, q, until=to)
     return BoundReviewResponse.model_validate({"items": items, "total": len(items)})
+
+
+def _bounded_review_window(
+    from_: datetime | None,
+    to: datetime | None,
+    since: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    """Validate and canonicalize a new bounded-view aware half-open window."""
+    start = from_ if from_ is not None else since
+    if to is not None and start is None:
+        raise HTTPException(status_code=400, detail="to requires from or since")
+    for name, value in (("from", start), ("to", to)):
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise HTTPException(status_code=422, detail=f"{name} must be timezone-aware")
+    if start is not None and to is not None and start >= to:
+        raise HTTPException(status_code=400, detail="from must be before to")
+    return (
+        start.astimezone(timezone.utc) if start is not None else None,
+        to.astimezone(timezone.utc) if to is not None else None,
+    )
+
+
+def _validated_states(states: list[BoundSeriesState] | None) -> list[str] | None:
+    """Reject duplicate state filters rather than broadening/rewriting them."""
+    if states is not None and len(set(states)) != len(states):
+        raise HTTPException(status_code=422, detail="states must be distinct")
+    return None if states is None else [str(state) for state in states]
+
+
+@router.get("/bounds/page", response_model=Page[BoundSeriesSummary])
+async def bounded_bounds_page(
+    module: BoundSeriesModule | None = Query(default=None),
+    states: list[BoundSeriesState] | None = Query(default=None),
+    from_: datetime | None = Query(default=None, alias="from"),
+    to: datetime | None = Query(default=None),
+    since: datetime | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=MAX_SEARCH_LENGTH),
+    sort: BoundSeriesSort = Query(default="state"),
+    direction: BoundSeriesDirection = Query(default="asc"),
+    limit: int = Query(default=50, ge=1, le=250),
+    offset: int = Query(default=0, ge=0),
+    service: DetectionReadinessService = Depends(get_detection_readiness_service),
+) -> Page[BoundSeriesSummary]:
+    """Return a compact SQL-paged Bound Review series view."""
+    start, end = _bounded_review_window(from_, to, since)
+    if states is not None and len(states) > 3:
+        raise HTTPException(status_code=422, detail="at most three states may be selected")
+    result = await asyncio.to_thread(
+        service.bounded_series_page,
+        module=module,
+        states=_validated_states(states),
+        since=start,
+        until=end,
+        query=q,
+        sort=sort,
+        direction=direction,
+        limit=limit,
+        offset=offset,
+    )
+    return Page[BoundSeriesSummary].model_validate(result)
+
+
+@router.get("/bounds/summary", response_model=BoundReviewSummary)
+async def bounded_bounds_summary(
+    module: BoundSeriesModule | None = Query(default=None),
+    from_: datetime | None = Query(default=None, alias="from"),
+    to: datetime | None = Query(default=None),
+    since: datetime | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=MAX_SEARCH_LENGTH),
+    service: DetectionReadinessService = Depends(get_detection_readiness_service),
+) -> BoundReviewSummary:
+    """Return global state/event cards, independent of page state selection."""
+    start, end = _bounded_review_window(from_, to, since)
+    result = await asyncio.to_thread(
+        service.bounded_series_page,
+        module=module,
+        states=None,
+        since=start,
+        until=end,
+        query=q,
+        sort="state",
+        direction="asc",
+        limit=50,
+        offset=0,
+        view="summary",
+    )
+    return BoundReviewSummary.model_validate(result)
+
+
+@router.get("/bounds/groups", response_model=BoundGroupsResponse)
+async def bounded_bounds_groups(
+    module: BoundSeriesModule | None = Query(default=None),
+    states: list[BoundSeriesState] | None = Query(default=None),
+    from_: datetime | None = Query(default=None, alias="from"),
+    to: datetime | None = Query(default=None),
+    since: datetime | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=MAX_SEARCH_LENGTH),
+    limit: int = Query(default=50, ge=1, le=250),
+    offset: int = Query(default=0, ge=0),
+    service: DetectionReadinessService = Depends(get_detection_readiness_service),
+) -> BoundGroupsResponse:
+    """Return optional module/state groups under the same global population filters."""
+    start, end = _bounded_review_window(from_, to, since)
+    if states is not None and len(states) > 3:
+        raise HTTPException(status_code=422, detail="at most three states may be selected")
+    result = await asyncio.to_thread(
+        service.bounded_series_page,
+        module=module,
+        states=_validated_states(states),
+        since=start,
+        until=end,
+        query=q,
+        sort="state",
+        direction="asc",
+        limit=limit,
+        offset=offset,
+        view="groups",
+    )
+    return BoundGroupsResponse.model_validate(result)
+
+
+@router.get("/bounds/detail", response_model=BoundSeriesDetail)
+async def bounded_bounds_detail(
+    module: BoundSeriesModule,
+    series_id: str = Query(min_length=1, max_length=512),
+    from_: datetime | None = Query(default=None, alias="from"),
+    to: datetime | None = Query(default=None),
+    since: datetime | None = Query(default=None),
+    service: DetectionReadinessService = Depends(get_detection_readiness_service),
+) -> BoundSeriesDetail:
+    """Return exact review summary, feature envelope and full-window counts."""
+    start, end = _bounded_review_window(from_, to, since)
+    result = await asyncio.to_thread(
+        service.bounded_series_detail,
+        module=module,
+        series_id=series_id,
+        since=start,
+        until=end,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Bound Review series not found")
+    return BoundSeriesDetail.model_validate(result)
+
+
+@router.get("/bounds/events", response_model=BoundEventsResponse)
+async def bounded_bounds_events(
+    module: BoundSeriesModule,
+    series_id: str = Query(min_length=1, max_length=512),
+    from_: datetime | None = Query(default=None, alias="from"),
+    to: datetime | None = Query(default=None),
+    since: datetime | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    service: DetectionReadinessService = Depends(get_detection_readiness_service),
+) -> BoundEventsResponse:
+    """Return one exact-key page in newest-first anomaly start order."""
+    start, end = _bounded_review_window(from_, to, since)
+    result = await asyncio.to_thread(
+        service.bounded_series_events,
+        module=module,
+        series_id=series_id,
+        since=start,
+        until=end,
+        limit=limit,
+        offset=offset,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Bound Review series not found")
+    return BoundEventsResponse.model_validate(result)
 
 
 @router.post("/bounds/suggestion", response_model=BoundSuggestionResponse)

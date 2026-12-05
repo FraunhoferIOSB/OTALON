@@ -1,6 +1,16 @@
 import { defineStore } from 'pinia'
 
 import { useApi, type ApiError, type ApiErrorDetailObject } from '~/composables/useApi'
+import type {
+  BoundReviewEventsPage,
+  BoundReviewGlobalSummary,
+  BoundReviewGroupSummary,
+  BoundReviewGroupsPage,
+  BoundReviewQuery,
+  BoundReviewSeriesDetail,
+  BoundReviewSeriesPage,
+  BoundReviewSelection,
+} from '~/types/api'
 import { operationErrorMessage } from '~/utils/permissions'
 
 export interface DetectionModule {
@@ -232,6 +242,46 @@ export const useDetectionStore = defineStore('detection', {
     boundsRequest: null as Promise<void> | null,
     boundsError: null as string | null,
     boundsSeq: 0,
+    boundedReviewMode: 'flat' as 'flat' | 'groups',
+    boundedReviewQuery: {
+      sort: 'state',
+      direction: 'asc',
+      limit: 50,
+      offset: 0,
+    } as BoundReviewQuery,
+    boundedReviewPage: null as BoundReviewSeriesPage | null,
+    boundedReviewPageLoading: false,
+    boundedReviewPageError: null as string | null,
+    boundedReviewSummary: null as BoundReviewGlobalSummary | null,
+    boundedReviewSummaryLoading: false,
+    boundedReviewSummaryError: null as string | null,
+    boundedReviewGroups: null as BoundReviewGroupsPage | null,
+    boundedReviewGroupsOffset: 0,
+    boundedReviewGroupsLoading: false,
+    boundedReviewGroupsError: null as string | null,
+    boundedReviewChildGroup: null as BoundReviewGroupSummary | null,
+    boundedReviewChildPage: null as BoundReviewSeriesPage | null,
+    boundedReviewChildOffset: 0,
+    boundedReviewChildLoading: false,
+    boundedReviewChildError: null as string | null,
+    boundedReviewSelection: null as BoundReviewSelection | null,
+    boundedReviewDetail: null as BoundReviewSeriesDetail | null,
+    boundedReviewDetailLoading: false,
+    boundedReviewDetailError: null as string | null,
+    boundedReviewEvents: null as BoundReviewEventsPage | null,
+    boundedReviewEventsLoading: false,
+    boundedReviewEventsError: null as string | null,
+    boundedReviewQueryRevision: 0,
+    boundedReviewWindowRevision: 0,
+    boundedReviewModeRevision: 0,
+    boundedReviewSelectionRevision: 0,
+    boundedReviewSummarySeq: 0,
+    boundedReviewSummaryRevision: 0,
+    boundedReviewPageSeq: 0,
+    boundedReviewGroupsSeq: 0,
+    boundedReviewChildSeq: 0,
+    boundedReviewDetailSeq: 0,
+    boundedReviewEventsSeq: 0,
   }),
   getters: {
     totalNoBounds: (state): number =>
@@ -249,6 +299,12 @@ export const useDetectionStore = defineStore('detection', {
     retrainCooldownActive(): boolean {
       return this.retrainCooldownRemainingSeconds > 0
     },
+    boundedReviewVisibleRows: (state): BoundReviewSeriesPage['items'] =>
+      state.boundedReviewQuery.states?.length === 0 ? [] : (state.boundedReviewPage?.items ?? []),
+    boundedReviewVisibleGroups: (state): BoundReviewGroupsPage['items'] =>
+      state.boundedReviewQuery.states?.length === 0 ? [] : (state.boundedReviewGroups?.items ?? []),
+    boundedReviewFeatureEventCounts: (state): Record<string, number> =>
+      state.boundedReviewDetail?.feature_event_counts ?? {},
   },
   actions: {
     async refreshReadiness(): Promise<void> {
@@ -270,6 +326,34 @@ export const useDetectionStore = defineStore('detection', {
           api.get<{ items: ArtifactManifestItem[] }>('/api/v1/operations/detection/artifacts'),
           api.get<Record<string, unknown>[]>('/api/v1/baselines'),
           this.filterBounds(boundParams),
+        ])
+        this.modules = readiness.modules
+        this.livePollIntervalSeconds = readiness.live_poll_interval_seconds ?? 5
+        this.artifacts = artifacts.items
+        this.baselines = baselines
+        try {
+          await this.loadLabelSources()
+        } catch (error: unknown) {
+          this.labelSourceWarning = error instanceof Error ? error.message : 'Label sources could not be loaded.'
+        }
+      } catch (error: unknown) {
+        this.error = operationErrorMessage(error, 'Detection data could not be loaded')
+      } finally {
+        this.loading = false
+      }
+    },
+    /** Load page metadata without invoking the legacy unbounded bounds read. */
+    async loadMetadata(): Promise<void> {
+      const api = useApi()
+      this.loading = true
+      this.error = null
+      try {
+        const [readiness, artifacts, baselines] = await Promise.all([
+          api.get<{ modules: DetectionModule[]; live_poll_interval_seconds?: number }>(
+            '/api/v1/operations/detection/readiness',
+          ),
+          api.get<{ items: ArtifactManifestItem[] }>('/api/v1/operations/detection/artifacts'),
+          api.get<Record<string, unknown>[]>('/api/v1/baselines'),
         ])
         this.modules = readiness.modules
         this.livePollIntervalSeconds = readiness.live_poll_interval_seconds ?? 5
@@ -325,6 +409,378 @@ export const useDetectionStore = defineStore('detection', {
         await request
       } finally {
         if (this.boundsRequest === request) this.boundsRequest = null
+      }
+    },
+    /** Update bounded-view filters, invalidate dependent reads, and refresh the active view. */
+    async setBoundedReviewQuery(patch: Partial<BoundReviewQuery>): Promise<void> {
+      const previous = this.boundedReviewQuery
+      const next = { ...previous, ...patch }
+      if (patch.states !== undefined) next.states = [...patch.states]
+      if (next.sort === undefined) next.sort = 'state'
+      if (next.direction === undefined) next.direction = 'asc'
+      if (next.limit === undefined) next.limit = 50
+      if (next.offset === undefined) next.offset = 0
+      const changed = (key: keyof BoundReviewQuery): boolean => {
+        const left = previous[key]
+        const right = next[key]
+        return Array.isArray(left) && Array.isArray(right)
+          ? left.length !== right.length || left.some((value, index) => value !== right[index])
+          : left !== right
+      }
+      const effectiveWindowChanged =
+        (previous.from ?? previous.since) !== (next.from ?? next.since) || changed('to')
+      const windowChanged = changed('from') || changed('since') || changed('to')
+      const filterChanged =
+        changed('module') || changed('states') || effectiveWindowChanged || changed('q') ||
+        changed('sort') || changed('direction') || changed('limit')
+      if (!filterChanged && !changed('offset')) return
+      if (filterChanged) next.offset = 0
+      this.boundedReviewQuery = next
+      this.boundedReviewQueryRevision += 1
+      const summaryKeyChanged = changed('module') || changed('q') || windowChanged
+      const summaryNeeded =
+        summaryKeyChanged || (this.boundedReviewSummary === null && !this.boundedReviewSummaryLoading)
+      if (summaryKeyChanged) {
+        this.boundedReviewSummarySeq += 1
+        this.boundedReviewSummaryRevision += 1
+        this.boundedReviewSummaryLoading = false
+      }
+      if (summaryNeeded) this.boundedReviewSummaryError = null
+      this.boundedReviewGroupsOffset = 0
+      this.boundedReviewChildOffset = 0
+      this.boundedReviewPageSeq += 1
+      this.boundedReviewGroupsSeq += 1
+      this.boundedReviewChildSeq += 1
+      this.boundedReviewPageLoading = false
+      this.boundedReviewGroupsLoading = false
+      this.boundedReviewChildLoading = false
+      this.boundedReviewPageError = null
+      this.boundedReviewGroupsError = null
+      this.boundedReviewChildError = null
+      this.boundedReviewPage = null
+      this.boundedReviewGroups = null
+      this.boundedReviewChildGroup = null
+      this.boundedReviewChildPage = null
+      if (windowChanged) {
+        this.boundedReviewWindowRevision += 1
+        this.boundedReviewDetailSeq += 1
+        this.boundedReviewEventsSeq += 1
+        this.boundedReviewDetailLoading = false
+        this.boundedReviewEventsLoading = false
+        this.boundedReviewDetailError = null
+        this.boundedReviewEventsError = null
+        this.boundedReviewDetail = null
+        this.boundedReviewEvents = null
+      }
+      if (windowChanged || changed('module')) {
+        this.boundedReviewDetail = null
+        this.boundedReviewEvents = null
+        this.boundedReviewEventsError = null
+        this.boundedReviewDetailError = null
+        if (!windowChanged) {
+          this.boundedReviewDetailSeq += 1
+          this.boundedReviewEventsSeq += 1
+          this.boundedReviewDetailLoading = false
+          this.boundedReviewEventsLoading = false
+        }
+      }
+      if (summaryNeeded) {
+        await this.refreshBoundedReview()
+        return
+      }
+      // Only states/sort/direction/limit/offset changed: refresh the active page/groups, not the global summary.
+      if (next.states?.length === 0) return
+      if (this.boundedReviewMode === 'groups') await this.loadBoundedReviewGroups(this.boundedReviewGroupsOffset)
+      else await this.loadBoundedReviewPage(this.boundedReviewQuery.offset ?? 0)
+    },
+    /** Switching presentation mode invalidates only mode-dependent reads and keeps the exact selection. */
+    async setBoundedReviewMode(mode: 'flat' | 'groups'): Promise<void> {
+      if (this.boundedReviewMode === mode) return
+      this.boundedReviewMode = mode
+      this.boundedReviewModeRevision += 1
+      this.boundedReviewSummarySeq += 1
+      this.boundedReviewSummaryRevision += 1
+      this.boundedReviewSummaryLoading = false
+      this.boundedReviewSummaryError = null
+      this.boundedReviewQuery = { ...this.boundedReviewQuery, offset: 0 }
+      this.boundedReviewGroupsOffset = 0
+      this.boundedReviewChildOffset = 0
+      this.boundedReviewPageSeq += 1
+      this.boundedReviewGroupsSeq += 1
+      this.boundedReviewChildSeq += 1
+      this.boundedReviewDetailSeq += 1
+      this.boundedReviewEventsSeq += 1
+      this.boundedReviewPageLoading = false
+      this.boundedReviewGroupsLoading = false
+      this.boundedReviewChildLoading = false
+      this.boundedReviewDetailLoading = false
+      this.boundedReviewEventsLoading = false
+      this.boundedReviewPageError = null
+      this.boundedReviewGroupsError = null
+      this.boundedReviewChildError = null
+      this.boundedReviewDetailError = null
+      this.boundedReviewEventsError = null
+      this.boundedReviewSummaryError = null
+      this.boundedReviewPage = null
+      this.boundedReviewGroups = null
+      this.boundedReviewChildGroup = null
+      this.boundedReviewChildPage = null
+      await this.refreshBoundedReview()
+    },
+    /** Refresh global cards and exactly one active flat/group page; never loads children or detail eagerly. */
+    async refreshBoundedReview(): Promise<void> {
+      if (this.boundedReviewQuery.states?.length === 0) {
+        this.boundedReviewPageSeq += 1
+        this.boundedReviewGroupsSeq += 1
+        this.boundedReviewChildSeq += 1
+        this.boundedReviewPageLoading = false
+        this.boundedReviewGroupsLoading = false
+        this.boundedReviewChildLoading = false
+        this.boundedReviewPageError = null
+        this.boundedReviewGroupsError = null
+        this.boundedReviewChildError = null
+        this.boundedReviewPage = null
+        this.boundedReviewGroups = null
+        this.boundedReviewChildGroup = null
+        this.boundedReviewChildPage = null
+        const summary = this.loadBoundedReviewSummary()
+        await summary
+        return
+      }
+      const summary = this.loadBoundedReviewSummary()
+      if (this.boundedReviewMode === 'groups') {
+        await Promise.all([summary, this.loadBoundedReviewGroups(this.boundedReviewGroupsOffset)])
+      } else {
+        await Promise.all([summary, this.loadBoundedReviewPage(this.boundedReviewQuery.offset)])
+      }
+    },
+    async loadBoundedReviewSummary(): Promise<void> {
+      const seq = ++this.boundedReviewSummarySeq
+      const summaryRevision = this.boundedReviewSummaryRevision
+      const params = boundedReviewWindowParams(this.boundedReviewQuery)
+      if (this.boundedReviewQuery.module) params.module = this.boundedReviewQuery.module
+      if (this.boundedReviewQuery.q) params.q = this.boundedReviewQuery.q
+      this.boundedReviewSummaryLoading = true
+      try {
+        const response = await useApi().get<BoundReviewGlobalSummary>('/api/v1/operations/bounds/summary', params)
+        if (seq !== this.boundedReviewSummarySeq || summaryRevision !== this.boundedReviewSummaryRevision) return
+        this.boundedReviewSummary = response
+        this.boundedReviewSummaryError = null
+      } catch (error: unknown) {
+        if (seq !== this.boundedReviewSummarySeq || summaryRevision !== this.boundedReviewSummaryRevision) return
+        this.boundedReviewSummaryError = (error as ApiError).message ?? 'Bound Review summary could not be loaded'
+      } finally {
+        if (seq === this.boundedReviewSummarySeq && summaryRevision === this.boundedReviewSummaryRevision) {
+          this.boundedReviewSummaryLoading = false
+        }
+      }
+    },
+    async loadBoundedReviewPage(requestedOffset?: number): Promise<void> {
+      if (this.boundedReviewQuery.states?.length === 0 || this.boundedReviewMode !== 'flat') return
+      let offset = requestedOffset ?? this.boundedReviewQuery.offset ?? 0
+      const seq = ++this.boundedReviewPageSeq
+      const queryRevision = this.boundedReviewQueryRevision
+      const modeRevision = this.boundedReviewModeRevision
+      this.boundedReviewQuery.offset = offset
+      this.boundedReviewPageLoading = true
+      this.boundedReviewPageError = null
+      const params = boundedReviewPageParams(this.boundedReviewQuery, offset)
+      try {
+        let response = await useApi().get<BoundReviewSeriesPage>('/api/v1/operations/bounds/page', params)
+        if (!isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'flat')) return
+        if (offset > 0 && response.total > 0 && offset >= response.total) {
+          offset = 0
+          this.boundedReviewQuery.offset = 0
+          response = await useApi().get<BoundReviewSeriesPage>(
+            '/api/v1/operations/bounds/page',
+            boundedReviewPageParams(this.boundedReviewQuery, 0),
+          )
+          if (!isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'flat')) return
+        }
+        this.boundedReviewPage = response
+        this.boundedReviewPageError = null
+      } catch (error: unknown) {
+        if (!isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'flat')) return
+        this.boundedReviewPageError = (error as ApiError).message ?? 'Bound Review page could not be loaded'
+      } finally {
+        if (isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'flat')) {
+          this.boundedReviewPageLoading = false
+        }
+      }
+    },
+    async loadBoundedReviewGroups(requestedOffset?: number): Promise<void> {
+      if (this.boundedReviewQuery.states?.length === 0 || this.boundedReviewMode !== 'groups') return
+      let offset = requestedOffset ?? this.boundedReviewGroupsOffset
+      const seq = ++this.boundedReviewGroupsSeq
+      const queryRevision = this.boundedReviewQueryRevision
+      const modeRevision = this.boundedReviewModeRevision
+      this.boundedReviewGroupsOffset = offset
+      this.boundedReviewGroupsLoading = true
+      this.boundedReviewGroupsError = null
+      const params = boundedReviewFilterParams(this.boundedReviewQuery)
+      params.limit = 9
+      params.offset = offset
+      try {
+        let response = await useApi().get<BoundReviewGroupsPage>('/api/v1/operations/bounds/groups', params)
+        if (!isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'groups')) return
+        if (offset > 0 && response.total > 0 && offset >= response.total) {
+          offset = 0
+          this.boundedReviewGroupsOffset = 0
+          params.offset = 0
+          response = await useApi().get<BoundReviewGroupsPage>('/api/v1/operations/bounds/groups', params)
+          if (!isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'groups')) return
+        }
+        this.boundedReviewGroups = response
+        this.boundedReviewGroupsError = null
+      } catch (error: unknown) {
+        if (!isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'groups')) return
+        this.boundedReviewGroupsError = (error as ApiError).message ?? 'Bound Review groups could not be loaded'
+      } finally {
+        if (isBoundedReviewPageCurrent(this, seq, queryRevision, modeRevision, 'groups')) {
+          this.boundedReviewGroupsLoading = false
+        }
+      }
+    },
+    async loadBoundedReviewChild(group: BoundReviewGroupSummary, offset = 0): Promise<void> {
+      if (this.boundedReviewQuery.states?.length === 0 || this.boundedReviewMode !== 'groups') return
+      const seq = ++this.boundedReviewChildSeq
+      const queryRevision = this.boundedReviewQueryRevision
+      const modeRevision = this.boundedReviewModeRevision
+      const activeChild = this.boundedReviewChildGroup
+      const isSameGroup = activeChild?.module === group.module && activeChild.state === group.state
+      this.boundedReviewChildGroup = group
+      this.boundedReviewChildOffset = offset
+      if (!isSameGroup) this.boundedReviewChildPage = null
+      else if (this.boundedReviewChildPage?.offset !== offset) this.boundedReviewChildPage = null
+      this.boundedReviewChildError = null
+      this.boundedReviewChildLoading = true
+      const params = boundedReviewWindowParams(this.boundedReviewQuery)
+      params.module = group.module
+      params.states = [group.state]
+      if (this.boundedReviewQuery.q !== undefined && this.boundedReviewQuery.q !== '') {
+        params.q = this.boundedReviewQuery.q
+      }
+      params.sort = this.boundedReviewQuery.sort ?? 'state'
+      params.direction = this.boundedReviewQuery.direction ?? 'asc'
+      params.limit = this.boundedReviewQuery.limit ?? 50
+      params.offset = offset
+      try {
+        let response = await useApi().get<BoundReviewSeriesPage>('/api/v1/operations/bounds/page', params)
+        if (!isBoundedReviewChildCurrent(this, seq, queryRevision, modeRevision, group)) return
+        if (offset > 0 && response.total > 0 && offset >= response.total) {
+          offset = 0
+          this.boundedReviewChildOffset = 0
+          params.offset = 0
+          response = await useApi().get<BoundReviewSeriesPage>('/api/v1/operations/bounds/page', params)
+          if (!isBoundedReviewChildCurrent(this, seq, queryRevision, modeRevision, group)) return
+        }
+        this.boundedReviewChildPage = response
+        this.boundedReviewChildError = null
+      } catch (error: unknown) {
+        if (!isBoundedReviewChildCurrent(this, seq, queryRevision, modeRevision, group)) return
+        this.boundedReviewChildError = (error as ApiError).message ?? 'Bound Review group series could not be loaded'
+      } finally {
+        if (isBoundedReviewChildCurrent(this, seq, queryRevision, modeRevision, group)) {
+          this.boundedReviewChildLoading = false
+        }
+      }
+    },
+    selectBoundedReviewSeries(selection: BoundReviewSelection | null): void {
+      this.boundedReviewSelectionRevision += 1
+      this.boundedReviewDetailSeq += 1
+      this.boundedReviewEventsSeq += 1
+      this.boundedReviewSelection = selection ? { ...selection } : null
+      this.boundedReviewDetail = null
+      this.boundedReviewEvents = null
+      this.boundedReviewDetailLoading = false
+      this.boundedReviewEventsLoading = false
+      this.boundedReviewDetailError = null
+      this.boundedReviewEventsError = null
+    },
+    /** Explicitly load exact-key detail, then only its first event page. */
+    async loadBoundedReviewDetail(): Promise<void> {
+      const selection = this.boundedReviewSelection
+      if (!selection) return
+      const seq = ++this.boundedReviewDetailSeq
+      const selectionRevision = this.boundedReviewSelectionRevision
+      const windowRevision = this.boundedReviewWindowRevision
+      const selectionModeRevision = this.boundedReviewModeRevision
+      const params: Record<string, unknown> = {
+        ...boundedReviewWindowParams(this.boundedReviewQuery),
+        module: selection.module,
+        series_id: selection.series_id,
+      }
+      const currentSelectionHasDetail = this.boundedReviewDetail !== null &&
+        this.boundedReviewDetail.item.module === selection.module &&
+        this.boundedReviewDetail.item.series_id === selection.series_id
+      this.boundedReviewDetailLoading = true
+      this.boundedReviewDetailError = null
+      if (!currentSelectionHasDetail) {
+        this.boundedReviewEventsSeq += 1
+        this.boundedReviewEventsLoading = false
+        this.boundedReviewEventsError = null
+        this.boundedReviewEvents = null
+      }
+      try {
+        const detail = await useApi().get<BoundReviewSeriesDetail>('/api/v1/operations/bounds/detail', params)
+        if (!isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'detail')) return
+        this.boundedReviewDetail = detail
+        this.boundedReviewEventsSeq += 1
+        this.boundedReviewEventsLoading = false
+        this.boundedReviewEventsError = null
+        this.boundedReviewEvents = null
+      const noEvents = detail.item.latest_event_ts === null &&
+        detail.item.violation_count === 0 && detail.item.nobounds_count === 0
+        if (noEvents) {
+          this.boundedReviewEvents = null
+          this.boundedReviewEventsError = null
+        } else {
+          await this.loadBoundedReviewEvents(0, 100)
+        }
+      } catch (error: unknown) {
+        if (!isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'detail')) return
+        this.boundedReviewDetailError = (error as ApiError).message ?? 'Bound Review detail could not be loaded'
+      } finally {
+        if (isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'detail')) {
+          this.boundedReviewDetailLoading = false
+        }
+      }
+    },
+    async loadBoundedReviewEvents(offset = 0, limit = 100): Promise<void> {
+      const selection = this.boundedReviewSelection
+      if (!selection) return
+      const seq = ++this.boundedReviewEventsSeq
+      const selectionRevision = this.boundedReviewSelectionRevision
+      const windowRevision = this.boundedReviewWindowRevision
+      const selectionModeRevision = this.boundedReviewModeRevision
+      const params: Record<string, unknown> = {
+        ...boundedReviewWindowParams(this.boundedReviewQuery),
+        module: selection.module,
+        series_id: selection.series_id,
+        limit,
+        offset,
+      }
+      this.boundedReviewEventsLoading = true
+      this.boundedReviewEventsError = null
+      try {
+        let response = await useApi().get<BoundReviewEventsPage>('/api/v1/operations/bounds/events', params)
+        if (!isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'events')) return
+        if (offset > 0 && response.total > 0 && offset >= response.total) {
+          offset = 0
+          params.offset = 0
+          response = await useApi().get<BoundReviewEventsPage>('/api/v1/operations/bounds/events', params)
+          if (!isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'events')) return
+        }
+        if (!isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'events')) return
+        this.boundedReviewEvents = response
+        this.boundedReviewEventsError = null
+      } catch (error: unknown) {
+        if (!isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'events')) return
+        this.boundedReviewEventsError = (error as ApiError).message ?? 'Bound Review events could not be loaded'
+      } finally {
+        if (isBoundedReviewSelectionCurrent(this, seq, selectionRevision, windowRevision, selectionModeRevision, selection, 'events')) {
+          this.boundedReviewEventsLoading = false
+        }
       }
     },
     async previewBoundsCorrection(
@@ -489,6 +945,88 @@ export const useDetectionStore = defineStore('detection', {
     },
   },
 })
+
+type BoundedReviewReadGuards = {
+  boundedReviewPageSeq: number
+  boundedReviewGroupsSeq: number
+  boundedReviewChildSeq: number
+  boundedReviewSummaryRevision: number
+  boundedReviewDetailSeq: number
+  boundedReviewEventsSeq: number
+  boundedReviewQueryRevision: number
+  boundedReviewModeRevision: number
+  boundedReviewWindowRevision: number
+  boundedReviewSelectionRevision: number
+  boundedReviewMode: 'flat' | 'groups'
+  boundedReviewSelection: BoundReviewSelection | null
+  boundedReviewChildGroup: BoundReviewGroupSummary | null
+}
+
+function boundedReviewWindowParams(query: BoundReviewQuery): Record<string, unknown> {
+  const params: Record<string, unknown> = {}
+  if (query.from !== undefined) params.from = query.from
+  else if (query.since !== undefined) params.since = query.since
+  if (query.to !== undefined) params.to = query.to
+  return params
+}
+
+function boundedReviewFilterParams(query: BoundReviewQuery): Record<string, unknown> {
+  const params = boundedReviewWindowParams(query)
+  if (query.module !== undefined) params.module = query.module
+  if (query.states !== undefined) params.states = [...query.states]
+  if (query.q !== undefined && query.q !== '') params.q = query.q
+  return params
+}
+
+function boundedReviewPageParams(query: BoundReviewQuery, offset: number): Record<string, unknown> {
+  return {
+    ...boundedReviewFilterParams(query),
+    sort: query.sort ?? 'state',
+    direction: query.direction ?? 'asc',
+    limit: query.limit ?? 50,
+    offset,
+  }
+}
+
+function isBoundedReviewPageCurrent(
+  state: BoundedReviewReadGuards,
+  seq: number,
+  queryRevision: number,
+  modeRevision: number,
+  mode: 'flat' | 'groups',
+): boolean {
+  const activeSeq = mode === 'flat' ? state.boundedReviewPageSeq : state.boundedReviewGroupsSeq
+  return activeSeq === seq && queryRevision === state.boundedReviewQueryRevision &&
+    modeRevision === state.boundedReviewModeRevision && state.boundedReviewMode === mode
+}
+
+function isBoundedReviewChildCurrent(
+  state: BoundedReviewReadGuards,
+  seq: number,
+  queryRevision: number,
+  modeRevision: number,
+  group: BoundReviewGroupSummary,
+): boolean {
+  return state.boundedReviewChildSeq === seq && queryRevision === state.boundedReviewQueryRevision &&
+    modeRevision === state.boundedReviewModeRevision && state.boundedReviewMode === 'groups' &&
+    state.boundedReviewChildGroup?.module === group.module && state.boundedReviewChildGroup.state === group.state
+}
+
+function isBoundedReviewSelectionCurrent(
+  state: BoundedReviewReadGuards,
+  seq: number,
+  selectionRevision: number,
+  windowRevision: number,
+  modeRevision: number,
+  selection: BoundReviewSelection,
+  lane: 'detail' | 'events',
+): boolean {
+  const activeSeq = lane === 'detail' ? state.boundedReviewDetailSeq : state.boundedReviewEventsSeq
+  return activeSeq === seq && selectionRevision === state.boundedReviewSelectionRevision &&
+    windowRevision === state.boundedReviewWindowRevision && modeRevision === state.boundedReviewModeRevision &&
+    state.boundedReviewSelection?.module === selection.module &&
+    state.boundedReviewSelection.series_id === selection.series_id
+}
 
 function validateIntervals(intervals: TrainingInterval[]): void {
   if (!intervals.length || intervals.some((item) => item.start >= item.end))

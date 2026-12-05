@@ -553,6 +553,164 @@ class DetectionReadinessService:
             ]
         return rows
 
+    def bounded_series_page(
+        self,
+        *,
+        module: str | None,
+        states: list[str] | None,
+        since: datetime | None,
+        until: datetime | None,
+        query: str | None,
+        sort: str,
+        direction: str,
+        limit: int,
+        offset: int,
+        view: str = "page",
+    ) -> dict[str, Any]:
+        """Fetch a SQL-paged Bound Review view and resolve labels only for its page."""
+        modules = [module] if module else list(MODULES)
+        protocol_hashes: list[str] = []
+        if query and "proto_traffic" in modules and self._proto_resolver is not None:
+            protocol_hashes = self._proto_resolver.matching_hashes(query)
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") if query else query
+        result = self._pg.query_bounded_series_view(
+            modules=modules,
+            window_from=since,
+            window_to=until,
+            feature_map={name: list(features) for name, features in FEATURES.items()},
+            query=escaped_query,
+            protocol_hashes=protocol_hashes,
+            states=states,
+            sort=sort,
+            direction=direction,
+            limit=limit,
+            offset=offset,
+            view=view,
+        )
+        if view == "summary":
+            counts = {
+                "NoBounds": int(result.get("no_bounds", 0)),
+                "BoundViolation": int(result.get("bound_violation", 0)),
+                "OK": int(result.get("ok_count", 0)),
+            }
+            total = int(result.get("total", 0))
+            if sum(counts.values()) != total:
+                raise RuntimeError("Bound Review summary population does not match state counts")
+            return {
+                "total": total,
+                "state_counts": counts,
+                "event_count": int(result.get("event_count", 0)),
+                "nobounds_count": int(result.get("nobounds_count", 0)),
+            }
+        if view == "groups":
+            items = self._json_list(result.get("items"))
+            return {
+                "items": items,
+                "total": int(result.get("total", 0)),
+                "limit": limit,
+                "offset": offset,
+                "has_more": offset + len(items) < int(result.get("total", 0)),
+            }
+        items = self._json_list(result.get("items"))
+        self._add_bounded_display_values(items)
+        return {
+            "items": items,
+            "total": int(result.get("total", 0)),
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < int(result.get("total", 0)),
+        }
+
+    def bounded_series_detail(
+        self,
+        *,
+        module: str,
+        series_id: str,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> dict[str, Any] | None:
+        """Load one exact fleet-selected review key and its complete envelope."""
+        row = self._pg.query_bounded_series_detail(
+            module=module,
+            series_id=series_id,
+            window_from=since,
+            window_to=until,
+            feature_map={name: list(features) for name, features in FEATURES.items()},
+        )
+        if row is None:
+            return None
+        item = dict(row.get("item") or {})
+        self._add_bounded_display_values([item])
+        features = list(FEATURES[module])
+        feature_counts = {
+            str(feature): int(count) for feature, count in (row.get("feature_event_counts") or {}).items()
+        }
+        for feature in features:
+            feature_counts.setdefault(feature, 0)
+        return {
+            "item": item,
+            "available_features": features,
+            "current_bounds": {
+                "lower_bounds": row.get("lower_bounds") or {},
+                "upper_bounds": row.get("upper_bounds") or {},
+            },
+            "feature_event_counts": feature_counts,
+        }
+
+    def bounded_series_events(
+        self,
+        *,
+        module: str,
+        series_id: str,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        offset: int,
+    ) -> dict[str, Any] | None:
+        """Load one bounded event page, retaining the full population total."""
+        result = self._pg.query_bounded_series_events(
+            module=module,
+            series_id=series_id,
+            window_from=since,
+            window_to=until,
+            feature_map={name: list(features) for name, features in FEATURES.items()},
+            limit=limit,
+            offset=offset,
+        )
+        if result is None:
+            return None
+        items = self._json_list(result.get("items"))
+        total = int(result.get("total", 0))
+        return {
+            "module": module,
+            "series_id": series_id,
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+        }
+
+    def _add_bounded_display_values(self, rows: list[dict[str, Any]]) -> None:
+        """Resolve protocol labels after SQL has selected the returned page."""
+        proto_rows = [row for row in rows if row.get("module") == "proto_traffic"]
+        if not proto_rows:
+            return
+        identifiers = [str(row["series_id"]) for row in proto_rows]
+        displays = self._proto_resolver.resolve_many(identifiers) if self._proto_resolver else identifiers
+        for row, display in zip(proto_rows, displays):
+            row["series_display"] = display
+
+    @staticmethod
+    def _json_list(value: Any) -> list[dict[str, Any]]:
+        """Normalize JSONB aggregate results without materializing population rows."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            decoded = json.loads(value)
+            return decoded if isinstance(decoded, list) else []
+        return value if isinstance(value, list) else []
+
     def _bounded_series_row(
         self,
         module: str,

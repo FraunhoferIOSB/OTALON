@@ -1,7 +1,7 @@
 <template>
   <div>
     <q-page class="proto-timeseries-page time-toolbar-page">
-      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate">
+      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate" @refresh="reload()">
         <div class="alarm-filter-panel row items-center no-wrap q-gutter-x-sm">
           <span class="alarm-filter-label text-caption text-muted">Alarm Filter</span>
           <q-select
@@ -31,19 +31,19 @@
       </SharedTimeToolbarRow>
 
       <SharedErrorBanner
-        :message="protoSourcesStore.error ?? protoTimeseriesStore.error"
-        @retry="reload()"
+        :message="explicitGroupError ?? protoSourcesStore.selectorPageError ?? protoSourcesStore.selectorDetailError ?? protoSourcesStore.selectorAlarmPageError ?? protoTimeseriesStore.error"
+        @retry="retryReads()"
         @dismiss="dismissError()"
       />
 
       <div class="splitter-wrapper" style="position: relative">
         <q-inner-loading
-          :showing="protoSourcesStore.isLoading && protoSourcesStore.protos.length === 0"
+          :showing="protoSourcesStore.selectorPageLoading && !protoSourcesStore.selectorPage"
           label="Loading protocols…"
         />
 
         <q-splitter
-          v-show="protoSourcesStore.protos.length > 0 || !protoSourcesStore.isLoading"
+          v-show="!!protoSourcesStore.selectorPage || (!initialDataLoading && !protoSourcesStore.selectorPageError)"
           v-model="splitterModel"
           :limits="[20, 60]"
           class="proto-timeseries-splitter"
@@ -52,11 +52,21 @@
             <div class="panel-left q-pa-sm">
               <ProtoSelectorTable
                 v-model:show-silent-profiled="boundShowSilentProfiled"
-                :protos="selectableProtos"
+                :protos="selectorProtos"
                 :initial-proto-id="initialProtoId"
                 :show-id-column="boundShowIdColumn"
-                :silent-profiled-count="protoTimeseriesStore.silentProfiledCount"
+                :silent-profiled-count="protoSourcesStore.selectorPage?.silent_profiled_total ?? 0"
+                server-mode
+                :total-rows="protoSourcesStore.selectorPage?.total ?? 0"
+                :offset="protoSourcesStore.selectorQuery.offset"
+                :page-size="protoSourcesStore.selectorQuery.limit"
+                :sort-by="protoSourcesStore.selectorQuery.sort"
+                :descending="protoSourcesStore.selectorQuery.direction === 'desc'"
+                :loading="protoSourcesStore.selectorPageLoading"
+                :selected-key="protoSourcesStore.selectorSelectedSeriesId"
                 @select="onProtoSelect"
+                @query-change="onSelectorQuery"
+                @page-request="onPageRequest"
               />
             </div>
           </template>
@@ -65,7 +75,7 @@
             <div class="panel-right">
               <SharedPanelSubjectHeading
                 :label="selectedProtoLabel"
-                :raw-id="protoSourcesStore.selectedProtoId"
+                :raw-id="protoSourcesStore.selectorSelectedSeriesId"
                 noun="protocol"
                 :icon="DOMAIN_ICONS.protocols"
                 :affected-features="selectedSeriesAlarmBadge.features"
@@ -75,14 +85,19 @@
                 :rhythm-anomaly="selectedAlarmRhythmAnomaly"
                 @reveal-feature="revealFeature"
               />
+              <div v-if="protoSourcesStore.selectorAlarmPage" class="row items-center q-gutter-xs q-px-sm">
+                <span class="text-caption text-muted">{{ protoSourcesStore.selectorAlarmPage.total }} alarms</span>
+                <q-btn flat dense label="Previous alarms" :disable="protoSourcesStore.selectorAlarmPage.offset <= 0 || protoSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(Math.max(0, protoSourcesStore.selectorAlarmPage!.offset - protoSourcesStore.selectorAlarmPage!.limit))" />
+                <q-btn flat dense label="Next alarms" :disable="!protoSourcesStore.selectorAlarmPage.has_more || protoSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(protoSourcesStore.selectorAlarmPage!.offset + protoSourcesStore.selectorAlarmPage!.limit)" />
+              </div>
               <ConnectionRhythmLane
-                v-if="frequencySeriesId && displaySettings.featureToggles.rhythmVisible"
+                v-if="frequencySeriesId && displaySettings.featureToggles?.rhythmVisible"
                 :selected-uci="frequencySeriesId"
                 :arrival-times="arrivalTimes"
                 :time-range="chartTimeRange"
                 :affected-features="selectedAlarmAffectedFeatures"
-                :windows-visible="displaySettings.featureToggles.windowsVisible"
-                :forecast-visible="displaySettings.featureToggles.forecastVisible"
+                :windows-visible="displaySettings.featureToggles?.windowsVisible"
+                :forecast-visible="displaySettings.featureToggles?.forecastVisible"
                 module="proto_traffic"
               />
               <ProtoFeaturePlotGrid
@@ -92,7 +107,7 @@
                 v-model:show-envelope="boundShowEnvelope"
                 v-model:show-id-column="boundShowIdColumn"
                 v-model:sample-max-points="boundSampleMaxPoints"
-                :selected-proto-id="protoSourcesStore.selectedProtoId"
+                :selected-proto-id="protoSourcesStore.selectorSelectedSeriesId"
                 :selected-proto-label="selectedProtoLabel"
                 :all-timeseries="allTimeseries"
                 :feature-labels="featureLabels"
@@ -130,20 +145,27 @@
 
 <script setup lang="ts">
 import type { FeatureTimeseries, FeatureName, AnomalyInterval, EnvelopeMode } from '~/types/golden-data'
+import type { AnomalyGroupItem } from '~/types/api'
 import { useProtoSourcesStore } from '~/stores/protoSourcesStore'
 import { DOMAIN_ICONS } from '~/composables/useNavigation'
 import { useProtoTimeseriesStore } from '~/stores/protoTimeseriesStore'
 import { useAlarmsStore } from '~/stores/alarmsStore'
 import { useAppStore } from '~/stores/appStore'
 import { useFrequencyStore } from '~/stores/frequencyStore'
-import { buildProtoAlarmSets, isProtoAnomalous } from '~/utils/proto-match'
-import { protoComparisonKey, protoFrequencySeriesId, protoLabelFromSeriesId } from '~/utils/protoHash'
+import { protoFrequencySeriesId } from '~/utils/protoHash'
 import { provideChatContext } from '~/composables/useChatContext'
 import { buildProtoTimeseriesContribution, buildTimeseriesSummary } from '~/utils/chatContext'
 import type { FeatureToggleDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
 import { useDisplaySettings } from '~/composables/useDisplaySettings'
 import { buildProtocolItems } from '~/utils/protocol'
-import { getSelectedSeriesAlarmBadge } from '~/utils/alarm-badge'
+import {
+  explicitAlarmGroupError,
+  mergeScopeGroups,
+  selectorAlarmScope,
+  selectorBadge,
+  selectorProto,
+  selectorSort,
+} from '~/utils/selector-consumer'
 
 definePageMeta({
   title: 'Protocols',
@@ -155,6 +177,18 @@ const protoSourcesStore = useProtoSourcesStore()
 const protoTimeseriesStore = useProtoTimeseriesStore()
 const alarmsStore = useAlarmsStore()
 const frequencyStore = useFrequencyStore()
+const initialDataLoading = ref(true)
+
+/**
+ * Exact explicit alarm group (selected or deep-linked) that may lie outside the
+ * first-50 list. Held page-locally so the shared Alarms pagination state is not
+ * touched; `explicitGroupError` is set when the exact read fails or 404s.
+ */
+const explicitGroup = ref<AnomalyGroupItem | null>(null)
+const explicitGroupError = ref<string | null>(null)
+let explicitGroupRequest = 0
+let explicitInflight: { id: string; window: unknown; request: number; promise: Promise<boolean> } | null = null
+let unmounted = false
 
 /**
  * Detection module whose frequency profiles this page inspects.
@@ -180,6 +214,10 @@ const {
 const initialProtoId = computed(() => (route.query.proto as string) ?? '')
 const initialAlarmGroup = computed(() => (route.query.alarmGroup as string) ?? '')
 const initialAlarmProtoId = computed(() => (route.query.alarmProtoId as string) ?? '')
+if (initialProtoId.value) {
+  protoSourcesStore.selectProto(initialProtoId.value)
+  protoSourcesStore.selectSelectorSeries(initialProtoId.value)
+}
 
 const FEATURE_LABELS: Record<string, string> = {
   proto_conn_count: 'Conn Count',
@@ -240,7 +278,12 @@ const boundSampleMaxPoints = computed<number>({
 
 const boundShowSilentProfiled = computed<boolean>({
   get: () => protoTimeseriesStore.showSilentProfiled,
-  set: (value: boolean) => protoTimeseriesStore.setShowSilentProfiled(value),
+  set: (value: boolean) => {
+    protoTimeseriesStore.setShowSilentProfiled(value)
+    void protoSourcesStore.setSelectorQuery({ include_silent_profiled: value }).then(() => {
+      if (protoSourcesStore.selectorSelectedSeriesId) return loadSelection()
+    })
+  },
 })
 
 const allTimeseries = computed<FeatureTimeseries[]>(() => {
@@ -269,19 +312,13 @@ const mappedAnomalyIntervals = computed<AnomalyInterval[]>(() => {
 })
 
 const selectedAlarmGroupId = ref<string | null>(null)
-const selectedAlarmAffectedFeatures = computed<string[]>(() => {
-  const group = alarmsStore.groups.find((item) => item.id === selectedAlarmGroupId.value)
-  if (!group) return []
-  const cache = alarmsStore.affectedFeaturesByGroup[group.id]
-  const selectedId = protoSourcesStore.selectedProtoId
-  const selectedProtocol = protoSourcesStore.selectedProtoItem?.protocol
-  const seriesId = group.series_ids.includes(selectedId ?? '')
-    ? selectedId
-    : group.series_ids.includes(selectedProtocol ?? '')
-      ? selectedProtocol
-      : selectedId
-  return cache?.bySeries[seriesId ?? '']?.features ?? []
+/** First producer summary of the selected group; port-collapse members may differ from the selected key. */
+const selectedAlarmSummary = computed(() => {
+  const evidence = protoSourcesStore.selectorAlarmPage?.items
+  if (!evidence || !selectedAlarmGroupId.value) return undefined
+  return evidence.find((item) => item.group_id === selectedAlarmGroupId.value)
 })
+const selectedAlarmAffectedFeatures = computed<string[]>(() => selectedAlarmSummary.value?.features ?? [])
 watch(
   selectedAlarmAffectedFeatures,
   (features) => {
@@ -290,80 +327,189 @@ watch(
   },
   { immediate: true },
 )
-const selectedAlarmRhythmAnomaly = computed<boolean>(() => {
-  const group = alarmsStore.groups.find((item) => item.id === selectedAlarmGroupId.value)
-  if (!group) return false
-  const cache = alarmsStore.affectedFeaturesByGroup[group.id]
-  const selectedId = protoSourcesStore.selectedProtoId
-  const selectedProtocol = protoSourcesStore.selectedProtoItem?.protocol
-  const seriesId = group.series_ids.includes(selectedId ?? '')
-    ? selectedId
-    : group.series_ids.includes(selectedProtocol ?? '')
-      ? selectedProtocol
-      : selectedId
-  return cache?.bySeries[seriesId ?? '']?.rhythmAnomaly ?? false
+const selectedAlarmRhythmAnomaly = computed<boolean>(() => selectedAlarmSummary.value?.rhythm_anomaly ?? false)
+const selectedSeriesAlarmBadge = computed(() => selectorBadge(protoSourcesStore.selectorAlarmPage?.badge))
+const selectorProtos = computed(() => (protoSourcesStore.selectorPage?.items ?? []).map(selectorProto))
+
+/**
+ * Ensure the selected group is available for scoping.
+ *
+ * Groups inside the loaded first page need no request. Otherwise exactly one
+ * bounded read by ID is made and kept page-locally; the shared Alarms store
+ * state is never modified. Stale results (selection changed, newer request,
+ * window reload, unmount) are dropped. A 404 or failed read leaves the group
+ * unresolved, so the scope fails closed instead of substituting other groups.
+ */
+async function ensureExplicitGroup(): Promise<boolean> {
+  const id = selectedAlarmGroupId.value
+  if (!id || alarmsStore.groups.some((group) => group.id === id)) {
+    explicitGroupRequest += 1
+    explicitInflight = null
+    explicitGroup.value = null
+    explicitGroupError.value = null
+    return true
+  }
+  if (explicitGroup.value?.id === id) {
+    explicitGroupError.value = null
+    return true
+  }
+  const windowAtStart = lastFetchParams.value
+  if (explicitInflight && explicitInflight.id === id && explicitInflight.window === windowAtStart) {
+    return explicitInflight.promise
+  }
+  const request = ++explicitGroupRequest
+  explicitGroup.value = null
+  explicitGroupError.value = null
+  const current = (): boolean => !unmounted
+    && request === explicitGroupRequest
+    && selectedAlarmGroupId.value === id
+    && lastFetchParams.value === windowAtStart
+  const promise = (async (): Promise<boolean> => {
+    try {
+      const group = await alarmsStore.fetchGroupById(id)
+      if (!current()) return false
+      explicitGroup.value = group
+      return true
+    } catch (error: unknown) {
+      if (!current()) return false
+      explicitGroupError.value = explicitAlarmGroupError(id, error)
+      return true
+    } finally {
+      if (explicitInflight?.request === request) explicitInflight = null
+    }
+  })()
+  explicitInflight = { id, window: windowAtStart, request, promise }
+  return promise
+}
+
+/** Alarm scope for the current selection; unresolved explicit selections fail closed. */
+function currentAlarmScope() {
+  return selectorAlarmScope(alarmsStore.groups, selectedAlarmGroupId.value, explicitGroup.value)
+}
+
+/**
+ * Apply an exact `alarmGroup` deep link once. The ID is selected whether or not it
+ * is inside the loaded first page; groups outside it are read lazily by exact ID.
+ */
+function applyExactDeepLink(): void {
+  if (deepLinkApplied.value || selectedAlarmGroupId.value || !initialAlarmGroup.value) return
+  selectedAlarmGroupId.value = initialAlarmGroup.value
+  deepLinkApplied.value = true
+}
+
+async function updateAlarmScope(): Promise<void> {
+  const requested = selectedAlarmGroupId.value
+  const authoritative = await ensureExplicitGroup()
+  if (!authoritative || unmounted || selectedAlarmGroupId.value !== requested) return
+  const patch = currentAlarmScope()
+  const changed = JSON.stringify(protoSourcesStore.selectorQuery.alarm_group_ids) !== JSON.stringify(patch.alarm_group_ids)
+    || protoSourcesStore.selectorQuery.alarm_group_id !== patch.alarm_group_id
+  if (changed) await protoSourcesStore.setSelectorQuery(patch)
+  if (!changed && protoSourcesStore.selectorSelectedSeriesId && protoSourcesStore.selectorDetail) {
+    await protoSourcesStore.loadSelectorAlarmPage(0, 100)
+  }
+}
+
+function onSelectorQuery(query: { q: string }): void {
+  void protoSourcesStore.setSelectorQuery(query)
+}
+
+function loadAlarmPage(offset: number): void {
+  void protoSourcesStore.loadSelectorAlarmPage(offset, protoSourcesStore.selectorAlarmPage?.limit ?? 100)
+}
+
+function onPageRequest(request: { offset: number; limit: number; sortBy?: string; descending?: boolean }): void {
+  const sort = selectorSort(request.sortBy, 'proto_traffic')
+  const direction = request.descending ? 'desc' : 'asc'
+  if (protoSourcesStore.selectorQuery.sort !== sort || protoSourcesStore.selectorQuery.direction !== direction) {
+    void protoSourcesStore.setSelectorQuery({ sort, direction }).then(() => protoSourcesStore.loadSelectorPage(0, request.limit))
+  } else {
+    void protoSourcesStore.loadSelectorPage(request.offset, request.limit)
+  }
+}
+
+async function loadSelectedPlots(): Promise<void> {
+  const detail = protoSourcesStore.selectorDetail?.item
+  const selected = protoSourcesStore.selectorSelectedSeriesId
+  // No new request may start after the page is gone or once the selection was emptied.
+  if (!selected || unmounted) return
+  const plottingId = detail?.timeseries_id ?? selected
+  const { start, stop } = lastFetchParams.value
+  await Promise.allSettled([
+    protoTimeseriesStore.fetchAllForProto(plottingId, start, stop),
+    // Same identity the lane gate derives (`frequencySeriesId`): the producer plotting ID.
+    frequencyStore.fetchProfile(protoFrequencySeriesId(plottingId), FREQUENCY_MODULE),
+  ])
+  // A stale continuation must not clear a NEWER selection's charts; only an emptied selection
+  // (or a page that was left while the request was in flight) clears.
+  if (unmounted || protoSourcesStore.selectorSelectedSeriesId === null) {
+    protoTimeseriesStore.plotData = {}
+    protoTimeseriesStore.anomalyIntervals = []
+    frequencyStore.clear()
+  }
+}
+
+/** Bumped whenever the page changes or clears the selected key, so an in-flight load is never shared across selections. */
+let selectionEpoch = 0
+let selectionInflight: { key: string; promise: Promise<void> } | null = null
+
+/** Identical selection loads (same epoch, key, window and alarm scope) share one in-flight execution. */
+function loadSelection(): Promise<void> {
+  const selectedId = protoSourcesStore.selectorSelectedSeriesId
+  if (!selectedId || unmounted) return Promise.resolve()
+  const query = protoSourcesStore.selectorQuery
+  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null])
+  if (selectionInflight?.key === key) return selectionInflight.promise
+  const entry = { key, promise: runSelection(selectedId) }
+  selectionInflight = entry
+  const clear = (): void => {
+    if (selectionInflight === entry) selectionInflight = null
+  }
+  entry.promise.then(clear, clear)
+  return entry.promise
+}
+
+async function runSelection(selectedId: string): Promise<void> {
+  const windowAtStart = `${protoSourcesStore.selectorQuery.start}|${protoSourcesStore.selectorQuery.stop}`
+  // The store clears detail on selection/window change, so a matching cached detail is current for this window.
+  const detailCached = protoSourcesStore.selectorDetail?.item.series_id === selectedId && !protoSourcesStore.selectorDetailError
+  if (!detailCached) {
+    await protoSourcesStore.loadSelectorDetail()
+  } else if (
+    (!protoSourcesStore.selectorAlarmPage || protoSourcesStore.selectorAlarmPageError)
+    && !protoSourcesStore.selectorAlarmPageLoading
+  ) {
+    await protoSourcesStore.loadSelectorAlarmPage(0, 100)
+  }
+  if (
+    unmounted
+    || `${protoSourcesStore.selectorQuery.start}|${protoSourcesStore.selectorQuery.stop}` !== windowAtStart
+    || protoSourcesStore.selectorSelectedSeriesId !== selectedId
+    || protoSourcesStore.selectorDetailError
+    || protoSourcesStore.selectorDetail?.item.series_id !== selectedId
+  ) return
+  protoSourcesStore.selectProto(selectedId)
+  await loadSelectedPlots()
+}
+
+watch(selectedAlarmGroupId, () => {
+  if (!unmounted && !initialDataLoading.value) void updateAlarmScope()
 })
-const selectedSeriesAlarmBadge = computed(() =>
-  getSelectedSeriesAlarmBadge(alarmsStore.groups, alarmsStore.affectedFeaturesByGroup, [
-    protoSourcesStore.selectedProtoId ?? '',
-    protoSourcesStore.selectedProtoItem?.protocol ?? '',
-  ]),
-)
+watch(() => alarmsStore.groups, () => {
+  if (!unmounted && !initialDataLoading.value) void updateAlarmScope()
+})
 
 const alarmGroupOptions = computed(() => {
-  return alarmsStore.groups.map((g) => ({
+  return mergeScopeGroups(alarmsStore.groups, explicitGroup.value).map((g) => ({
     label: `${g.primary_type} (${buildProtocolItems(g.series_ids, g.protocols ?? []).length} protocols)`,
     value: g.id,
   }))
 })
 
-const protoAlarmSets = computed(() => buildProtoAlarmSets(alarmsStore.groups))
-const anomalousProtoIds = computed(() => protoAlarmSets.value.anomalousIds)
-const groupProtocolMap = computed(() => protoAlarmSets.value.groupProtocolMap)
-
-const enrichedProtos = computed(() => {
-  const ids = anomalousProtoIds.value
-  if (!selectedAlarmGroupId.value) {
-    return protoSourcesStore.protos.map((p) => ({
-      ...p,
-      state: isProtoAnomalous(p, ids) ? 'anomaly' : 'normal',
-    }))
-  }
-  const affectedIds = groupProtocolMap.value.get(selectedAlarmGroupId.value)
-  if (!affectedIds) {
-    return protoSourcesStore.protos.map((p) => ({
-      ...p,
-      state: isProtoAnomalous(p, ids) ? 'anomaly' : 'normal',
-    }))
-  }
-  return protoSourcesStore.protos
-    .filter((p) => isProtoAnomalous(p, affectedIds))
-    .map((p) => ({ ...p, state: isProtoAnomalous(p, ids) ? 'anomaly' : 'normal' }))
-})
-
-const selectableProtos = computed(() => {
-  if (!protoTimeseriesStore.showSilentProfiled) return enrichedProtos.value
-  // Profiles are keyed by hash while the rows carry readable stacks, so a
-  // silent protocol would otherwise render as a bare number (UI-093).
-  const knownStacks = protoSourcesStore.protos.map((proto) => proto.protocol || proto.id)
-  const live = new Set(enrichedProtos.value.map((proto) => protoComparisonKey(proto.protocol || proto.id, knownStacks)))
-  return [
-    ...enrichedProtos.value,
-    ...protoTimeseriesStore.profiledProtocols
-      .filter((id) => !live.has(protoComparisonKey(id, knownStacks)))
-      .map((id) => ({
-        id,
-        protocol: protoLabelFromSeriesId(id, knownStacks),
-        presence: 'silent' as const,
-        state: 'normal' as const,
-      })),
-  ]
-})
-
 const selectedProtoLabel = computed(() => {
-  const item = protoSourcesStore.selectedProtoItem
-  if (!item) return null
-  return item.protocol || item.id
+  const item = protoSourcesStore.selectorDetail?.item
+    ?? protoSourcesStore.selectorPage?.items.find((row) => row.series_id === protoSourcesStore.selectorSelectedSeriesId)
+  return item?.protocol || item?.series_display || item?.series_id || null
 })
 
 /**
@@ -378,7 +524,7 @@ const selectedProtoLabel = computed(() => {
  * every protocol reports "No profile" while 15 profiles exist.
  */
 const frequencySeriesId = computed<string | null>(() => {
-  const id = protoSourcesStore.selectedProtoId
+  const id = protoSourcesStore.selectorDetail?.item.timeseries_id ?? protoSourcesStore.selectorSelectedSeriesId
   return id ? protoFrequencySeriesId(id) : null
 })
 
@@ -396,49 +542,90 @@ const arrivalTimes = computed<string[]>(() => {
 })
 
 async function loadInitialData(): Promise<void> {
+  initialDataLoading.value = true
   const params = appStore.freshApiTimeParams()
   lastFetchParams.value = params
   chartTimeRange.value = params
   const { start, stop } = params
 
   await Promise.allSettled([
-    protoSourcesStore.fetchProtos(start, stop),
-    protoTimeseriesStore.fetchProfiledProtocols(),
     protoTimeseriesStore.fetchFeatures(),
     alarmsStore.fetchGroups({ module: undefined }, { start, stop }),
   ])
-  protoTimeseriesStore.setLiveProtocols(protoSourcesStore.protos.map((proto) => proto.id))
-  protoTimeseriesStore.setLiveProtocols(protoSourcesStore.protos.map((proto) => proto.id))
+  if (unmounted) return
+  applyExactDeepLink()
+  const authoritative = await ensureExplicitGroup()
+  if (unmounted) return
+  const query = {
+    start,
+    stop,
+    nonzero: true,
+    include_silent_profiled: protoTimeseriesStore.showSilentProfiled,
+    ...currentAlarmScope(),
+  }
+  const queryChanged = Object.entries(query).some(([key, value]) =>
+    JSON.stringify(protoSourcesStore.selectorQuery[key as keyof typeof protoSourcesStore.selectorQuery]) !== JSON.stringify(value),
+  )
+  await protoSourcesStore.setSelectorQuery(query)
+  if (unmounted) return
+  if (!queryChanged) await protoSourcesStore.refreshSelectorPage()
+  if (
+    !unmounted
+    && protoSourcesStore.selectorSelectedSeriesId
+    && !protoSourcesStore.selectorDetail
+    && !protoSourcesStore.selectorDetailError
+  ) {
+    await loadSelection()
+  }
+  if (unmounted) return
+  initialDataLoading.value = false
+  // The selection changed or the window moved while the exact group read was pending.
+  if (!authoritative) void updateAlarmScope()
 }
 
 async function reload(): Promise<void> {
   await loadInitialData()
-  if (protoSourcesStore.selectedProtoId) {
-    const params = lastFetchParams.value
-    chartTimeRange.value = params
-    const { start, stop } = params
-    await Promise.allSettled([
-      protoTimeseriesStore.fetchAllForProto(protoSourcesStore.selectedProtoId, start, stop),
-      frequencyStore.fetchProfile(protoFrequencySeriesId(protoSourcesStore.selectedProtoId), FREQUENCY_MODULE),
-    ])
-  }
+  if (!unmounted && protoSourcesStore.selectorSelectedSeriesId) await loadSelection()
+}
+
+function retryReads(): void {
+  if (explicitGroupError.value) void updateAlarmScope()
+  else if (protoSourcesStore.selectorPageError) void protoSourcesStore.refreshSelectorPage()
+  else if (protoSourcesStore.selectorAlarmPageError) {
+    void protoSourcesStore.loadSelectorAlarmPage(protoSourcesStore.selectorAlarmPage?.offset ?? 0, protoSourcesStore.selectorAlarmPage?.limit ?? 100)
+  } else if (protoSourcesStore.selectorDetailError && protoSourcesStore.selectorSelectedSeriesId) void loadSelection()
+  else void reload()
 }
 
 function dismissError(): void {
-  protoSourcesStore.error = null
+  explicitGroupError.value = null
+  protoSourcesStore.selectorPageError = null
+  protoSourcesStore.selectorDetailError = null
+  protoSourcesStore.selectorAlarmPageError = null
   protoTimeseriesStore.error = null
 }
 
-function onProtoSelect(protoItem: { id: string } | null): void {
+async function onProtoSelect(protoItem: { id: string } | null): Promise<void> {
+  if (unmounted) return
   if (protoItem) {
+    const previousId = protoSourcesStore.selectorSelectedSeriesId
     protoSourcesStore.selectProto(protoItem.id)
-    const params = lastFetchParams.value
-    chartTimeRange.value = params
-    const { start, stop } = params
-    protoTimeseriesStore.fetchAllForProto(protoItem.id, start, stop)
-    frequencyStore.fetchProfile(protoFrequencySeriesId(protoItem.id), FREQUENCY_MODULE)
+    protoSourcesStore.selectSelectorSeries(protoItem.id)
+    // Same-ID click keeps cached detail, alarms, charts and the current page; only a real change resets them.
+    if (previousId !== protoItem.id) {
+      selectionEpoch += 1
+      protoTimeseriesStore.plotData = {}
+      protoTimeseriesStore.anomalyIntervals = []
+      frequencyStore.clear()
+      await protoSourcesStore.setSelectorQuery({ q: '' })
+    }
+    // A newer selection (or deliberate deselection) owns the page now; do not relaunch for this one.
+    if (unmounted || protoSourcesStore.selectorSelectedSeriesId !== protoItem.id) return
+    await loadSelection()
   } else {
+    selectionEpoch += 1
     protoSourcesStore.selectProto(null)
+    protoSourcesStore.selectSelectorSeries(null)
     protoTimeseriesStore.plotData = {}
     protoTimeseriesStore.anomalyIntervals = []
     frequencyStore.clear()
@@ -450,17 +637,23 @@ async function softReload(): Promise<void> {
   lastFetchParams.value = params
   chartTimeRange.value = params
   const { start, stop } = params
-  await Promise.allSettled([
-    protoSourcesStore.fetchProtos(start, stop),
-    ...(protoTimeseriesStore.showSilentProfiled ? [protoTimeseriesStore.fetchProfiledProtocols()] : []),
-    alarmsStore.fetchGroups({ module: undefined }, { start, stop }),
-  ])
-  if (protoSourcesStore.selectedProtoId) {
-    await Promise.allSettled([
-      protoTimeseriesStore.fetchAllForProto(protoSourcesStore.selectedProtoId, start, stop),
-      frequencyStore.fetchProfile(protoFrequencySeriesId(protoSourcesStore.selectedProtoId), FREQUENCY_MODULE),
-    ])
+  await alarmsStore.fetchGroups({ module: undefined }, { start, stop })
+  if (unmounted) return
+  await ensureExplicitGroup()
+  if (unmounted) return
+  const patch = {
+    start,
+    stop,
+    include_silent_profiled: protoTimeseriesStore.showSilentProfiled,
+    ...currentAlarmScope(),
   }
+  const changed = Object.entries(patch).some(([key, value]) =>
+    JSON.stringify(protoSourcesStore.selectorQuery[key as keyof typeof protoSourcesStore.selectorQuery]) !== JSON.stringify(value),
+  )
+  await protoSourcesStore.setSelectorQuery(patch)
+  if (unmounted) return
+  if (!changed) await protoSourcesStore.refreshSelectorPage()
+  if (!unmounted && protoSourcesStore.selectorSelectedSeriesId) await loadSelection()
 }
 
 function onTimeUpdate(): void {
@@ -468,21 +661,8 @@ function onTimeUpdate(): void {
 }
 
 async function pollLiveData(): Promise<void> {
-  const params = appStore.freshApiTimeParams()
-  lastFetchParams.value = params
-  chartTimeRange.value = params
-  const { start, stop } = params
-
-  alarmsStore.fetchGroups({ module: undefined }, { start, stop })
-  protoSourcesStore.fetchProtos(start, stop)
-  if (protoTimeseriesStore.showSilentProfiled) protoTimeseriesStore.fetchProfiledProtocols()
-
-  if (!protoSourcesStore.selectedProtoId) return
   if (protoTimeseriesStore.isLoading) return
-  await Promise.allSettled([
-    protoTimeseriesStore.fetchAllForProto(protoSourcesStore.selectedProtoId, start, stop),
-    frequencyStore.fetchProfile(protoFrequencySeriesId(protoSourcesStore.selectedProtoId), FREQUENCY_MODULE),
-  ])
+  await softReload()
 }
 
 const liveEnabled = computed(() => appStore.liveMode)
@@ -502,7 +682,7 @@ const deepLinkApplied = ref(false)
 watch(
   () => alarmsStore.groups,
   (groups) => {
-    if (deepLinkApplied.value) return
+    if (unmounted || deepLinkApplied.value) return
     if (groups.length === 0) return
     if (!initialAlarmGroup.value && !initialAlarmProtoId.value) {
       deepLinkApplied.value = true
@@ -516,6 +696,9 @@ watch(
         deepLinkApplied.value = true
         return
       }
+      // Exact group outside the loaded first page: select it; it is read lazily by ID.
+      applyExactDeepLink()
+      return
     }
 
     if (initialAlarmProtoId.value) {
@@ -556,27 +739,29 @@ onMounted(() => {
  * the page is gone.
  */
 onUnmounted(() => {
+  unmounted = true
   frequencyStore.clear()
 })
 
 provideChatContext(() => {
-  const protoItem = protoSourcesStore.selectedProtoItem
   const contrib = buildProtoTimeseriesContribution({
-    protos: enrichedProtos.value.map((p) => ({
+    protos: selectorProtos.value.map((p) => ({
       id: p.id,
       label: p.protocol || p.id,
       isAnomalous: p.state === 'anomaly',
     })),
-    selectedProto: protoItem ? { id: protoItem.id, label: protoItem.protocol || protoItem.id } : null,
+    selectedProto: protoSourcesStore.selectorSelectedSeriesId
+      ? { id: protoSourcesStore.selectorSelectedSeriesId, label: selectedProtoLabel.value ?? protoSourcesStore.selectorSelectedSeriesId }
+      : null,
     filters: {
       alarm_group_id: selectedAlarmGroupId.value ?? null,
     },
-    totalProtos: protoSourcesStore.protos.length,
+    totalProtos: protoSourcesStore.selectorPage?.total ?? 0,
   })
 
-  if (protoItem) {
+  if (protoSourcesStore.selectorSelectedSeriesId) {
     const summaryTable = buildTimeseriesSummary({
-      seriesId: protoItem.id,
+      seriesId: protoSourcesStore.selectorDetail?.item.timeseries_id ?? protoSourcesStore.selectorSelectedSeriesId,
       plotData: protoTimeseriesStore.visiblePlotData,
       featureLabels: FEATURE_LABELS,
     })

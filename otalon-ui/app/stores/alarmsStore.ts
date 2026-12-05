@@ -8,9 +8,13 @@
  * Uses the Options API pattern so that `$reset()` works automatically.
  */
 import { defineStore } from 'pinia'
+import { markRaw, shallowRef } from 'vue'
+import type { ShallowRef } from 'vue'
 
 import type { AlarmFilter, AnomalyGroupItem, AnomalyGroupsResponse, UpdateGroupRequest } from '~/types/api'
-import { getGroupsForSeries } from '~/utils/alarm-badge'
+import type { SelectedSeriesAlarmBadge } from '~/utils/alarm-badge'
+import { AlarmSeriesGroupIndex } from '~/utils/alarm-series-index'
+import type { AlarmGroupMemberReference, SeriesMatchOrientation } from '~/utils/alarm-series-index'
 
 /**
  * Shape of the alarms store reactive state.
@@ -27,6 +31,8 @@ export interface AlarmsState {
   totalRowCount: number
   hasMore: boolean
   isLoadingMore: boolean
+  groupsQueryWindow: string
+  groupsQueryRevision: number
 }
 
 interface AffectedFeaturesCacheEntry {
@@ -39,6 +45,35 @@ export interface AffectedFeaturesBySeriesEntry {
   features: string[]
   state: 'NoBounds' | 'BoundViolation' | undefined
   rhythmAnomaly: boolean
+}
+
+interface AlarmIndexLifecycle {
+  buildCount: number
+  /** Plain (non-tracking) count of diagnostic observations, source of `verificationSignal`. */
+  verificationObservations: number
+  /** Narrow reactive signal: bumped when the raw index counter actually changes or resets. */
+  verificationSignal: ShallowRef<number>
+}
+
+const alarmIndexLifecycles = new WeakMap<object, AlarmIndexLifecycle>()
+
+function lifecycleFor(state: object): AlarmIndexLifecycle {
+  let lifecycle = alarmIndexLifecycles.get(state)
+  if (!lifecycle) {
+    lifecycle = { buildCount: 0, verificationObservations: 0, verificationSignal: shallowRef(0) }
+    alarmIndexLifecycles.set(state, lifecycle)
+  }
+  return lifecycle
+}
+
+/** Notify diagnostic readers without reading (and thereby tracking) the signal. */
+function signalVerificationChange(lifecycle: AlarmIndexLifecycle): void {
+  lifecycle.verificationObservations += 1
+  lifecycle.verificationSignal.value = lifecycle.verificationObservations
+}
+
+function queryWindowIdentity(params: Record<string, unknown>): string {
+  return JSON.stringify([params.module ?? null, params.start ?? null, params.stop ?? null])
 }
 
 /**
@@ -101,9 +136,44 @@ export const useAlarmsStore = defineStore('alarms', {
     totalRowCount: 0,
     hasMore: false,
     isLoadingMore: false,
+    groupsQueryWindow: queryWindowIdentity({}),
+    groupsQueryRevision: 0,
   }),
 
   getters: {
+    /** Cached index over the current ordered identity snapshot. */
+    alarmSeriesGroupIndex(state): AlarmSeriesGroupIndex<AnomalyGroupItem> {
+      void state.groupsQueryWindow
+      void state.groupsQueryRevision
+      for (const group of state.groups) {
+        void group.id
+        for (const seriesId of group.series_ids) void seriesId
+      }
+      const lifecycle = lifecycleFor(state)
+      lifecycle.buildCount += 1
+      return markRaw(new AlarmSeriesGroupIndex(state.groups, () => signalVerificationChange(lifecycle)))
+    },
+
+    alarmSeriesGroupIndexBuildCount(state): number {
+      void this.alarmSeriesGroupIndex
+      return lifecycleFor(state).buildCount
+    },
+
+    alarmSeriesGroupIndexRevision(state): number {
+      void this.alarmSeriesGroupIndex
+      return lifecycleFor(state).buildCount
+    },
+
+    /**
+     * Live count of actual matcher verifications on the current index.
+     * The raw index is markRaw, so a narrow reactive signal (bumped by the
+     * index on every counted verification or reset) invalidates this getter.
+     */
+    alarmSeriesCandidateVerifications(state): number {
+      void lifecycleFor(state).verificationSignal.value
+      return this.alarmSeriesGroupIndex.candidateVerifications
+    },
+
     /**
      * The currently selected anomaly group.
      *
@@ -346,13 +416,29 @@ export const useAlarmsStore = defineStore('alarms', {
       try {
         const params = { ...buildQueryParams(this.filter), ...timeParams }
         const response = await $fetch<AnomalyGroupsResponse>('/api/v1/anomalies/groups', { params })
-        this.applyGroupsPage(response, { append: false })
+        this.applyGroupsPage(response, { append: false, queryWindow: queryWindowIdentity(params) })
       } catch (error: unknown) {
         this.error = `Failed to fetch alarm groups: ${extractErrorMessage(error)}`
       } finally {
         this.isLoading = false
         this.isInitialLoad = false
       }
+    },
+
+    /**
+     * Read one anomaly group by exact ID through the bounded single-row endpoint.
+     *
+     * Nonmutating: returns the loaded group without touching `groups`,
+     * `totalRowCount`, `hasMore`, the query window/revision, filters, the
+     * selected group or affected-feature caches, so Alarms pagination is
+     * never poisoned by an explicitly loaded row. Failures propagate to the
+     * caller; this action never sets the shared `error` state.
+     *
+     * @param id - Exact anomaly group ID.
+     * @returns The group exactly as serialized by the list endpoint.
+     */
+    async fetchGroupById(id: string): Promise<AnomalyGroupItem> {
+      return await $fetch<AnomalyGroupItem>(`/api/v1/anomalies/groups/${encodeURIComponent(id)}`)
     },
 
     /**
@@ -371,14 +457,20 @@ export const useAlarmsStore = defineStore('alarms', {
      * @param response - The API page.
      * @param options - `append: true` to extend the list, otherwise replace.
      */
-    applyGroupsPage(response: AnomalyGroupsResponse, options: { append: boolean }): void {
+    applyGroupsPage(
+      response: AnomalyGroupsResponse,
+      options: { append: boolean; queryWindow?: string },
+    ): void {
       const incoming = response.data ?? []
       if (options.append) {
-        const seen = new Set(this.groups.map((group) => group.id))
-        this.groups = [...this.groups, ...incoming.filter((group) => !seen.has(group.id))]
+        const existingIds = new Set(this.groups.map((group) => group.id))
+        const appended = incoming.filter((group) => !existingIds.has(group.id))
+        this.groups = [...this.groups, ...appended]
       } else {
         this.groups = incoming
       }
+      if (options.queryWindow !== undefined) this.groupsQueryWindow = options.queryWindow
+      this.groupsQueryRevision += 1
       this.totalRowCount = response.row_count ?? (options.append ? this.totalRowCount : 0)
       this.hasMore = this.groups.length < this.totalRowCount
     },
@@ -401,7 +493,7 @@ export const useAlarmsStore = defineStore('alarms', {
         const limit = this.filter.limit ?? 50
         const params = { ...buildQueryParams(this.filter), offset, limit, ...timeParams }
         const response = await $fetch<AnomalyGroupsResponse>('/api/v1/anomalies/groups', { params })
-        this.applyGroupsPage(response, { append: true })
+        this.applyGroupsPage(response, { append: true, queryWindow: queryWindowIdentity(params) })
       } catch (error: unknown) {
         this.error = `Failed to load more alarm groups: ${extractErrorMessage(error)}`
       } finally {
@@ -428,11 +520,64 @@ export const useAlarmsStore = defineStore('alarms', {
      * @param seriesIds - Series/UCIs to load alarm detail for.
      */
     async loadAffectedFeaturesForSeries(seriesIds: string[]): Promise<void> {
-      const relevant = getGroupsForSeries(this.groups, seriesIds).filter(
+      const relevant = this.getGroupsForSeries(seriesIds).filter(
         (group) => !this.affectedFeaturesByGroup[group.id],
       )
       if (relevant.length === 0) return
       await Promise.allSettled(relevant.map((group) => this.fetchAffectedFeatures(group)))
+    },
+
+    /** Groups covered by selected IDs, in loaded group order. */
+    getGroupsForSeries(seriesIds: readonly string[]): AnomalyGroupItem[] {
+      const selectedIds = seriesIds.filter(Boolean)
+      if (selectedIds.length === 0) return []
+      return this.alarmSeriesGroupIndex.findGroupsForSeries(selectedIds).map(({ group }) => group)
+    },
+
+    /** Row-state query using the same indexed-left matcher as the alarm list. */
+    hasAlarmForSeries(seriesId: string): boolean {
+      return this.getGroupsForSeries([seriesId]).length > 0
+    },
+
+    /** Matching members in one loaded group, returned in member order. */
+    getMatchingMembersForGroup(
+      group: AnomalyGroupItem,
+      selectedIds: readonly string[],
+      orientation: SeriesMatchOrientation = 'indexed-left',
+    ): AlarmGroupMemberReference<AnomalyGroupItem>[] {
+      const ids = selectedIds.filter(Boolean)
+      if (ids.length === 0) return []
+      return this.alarmSeriesGroupIndex.findMembersForGroup(group, ids, orientation)
+    },
+
+    matchesGroupSeries(
+      group: AnomalyGroupItem,
+      seriesId: string,
+      orientation: SeriesMatchOrientation = 'indexed-left',
+    ): boolean {
+      return this.getMatchingMembersForGroup(group, [seriesId], orientation).length > 0
+    },
+
+    /** Selected evidence mirrors the slow badge's first-member and state-priority rules. */
+    getSelectedSeriesAlarmBadge(seriesIds: readonly string[]): SelectedSeriesAlarmBadge {
+      const selectedIds = seriesIds.filter(Boolean)
+      if (selectedIds.length === 0) return { features: [], state: undefined }
+
+      const features = new Set<string>()
+      let state: SelectedSeriesAlarmBadge['state']
+      for (const { group, memberId } of this.alarmSeriesGroupIndex.findGroupsForSeries(selectedIds)) {
+        if (!memberId) continue
+        const entry = this.affectedFeaturesByGroup[group.id]?.bySeries[memberId]
+        if (!entry) continue
+        entry.features.forEach((feature) => features.add(feature))
+        if (entry.state === 'NoBounds') state = 'NoBounds'
+        else if (entry.state === 'BoundViolation' && state === undefined) state = 'BoundViolation'
+      }
+      return { features: [...features], state }
+    },
+
+    resetAlarmSeriesCandidateVerifications(): void {
+      this.alarmSeriesGroupIndex.resetCandidateVerifications()
     },
 
     /**
@@ -561,9 +706,24 @@ export const useAlarmsStore = defineStore('alarms', {
     handleAnomalyUpdate(data: AnomalyGroupItem): void {
       const index = this.groups.findIndex((g) => g.id === data.id)
       if (index >= 0) {
-        this.groups[index] = data
+        const current = this.groups[index]
+        if (current && current.series_ids.length === data.series_ids.length &&
+          current.series_ids.every((seriesId, memberOrdinal) => seriesId === data.series_ids[memberOrdinal])) {
+          const currentRecord = current as unknown as Record<string, unknown>
+          const incomingRecord = data as unknown as Record<string, unknown>
+          for (const key of Object.keys(currentRecord)) {
+            if (key !== 'id' && key !== 'series_ids' && !(key in incomingRecord)) Reflect.deleteProperty(currentRecord, key)
+          }
+          for (const [key, value] of Object.entries(incomingRecord)) {
+            if (key !== 'id' && key !== 'series_ids') currentRecord[key] = value
+          }
+        } else {
+          this.groups[index] = data
+          this.groupsQueryRevision += 1
+        }
       } else {
         this.groups.unshift(data)
+        this.groupsQueryRevision += 1
       }
     },
   },

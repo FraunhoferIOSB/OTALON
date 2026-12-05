@@ -64,6 +64,16 @@ class ProtoHashResolver:
             self._refresh()
         return [self._cache.get(h, h) for h in hash_values]
 
+    def matching_hashes(self, needle: str) -> list[str]:
+        """Return cached vocabulary hashes whose display contains ``needle``.
+
+        Matching is case-insensitive literal substring matching. Refreshing
+        uses the same TTL and failure behavior as ordinary hash resolution.
+        """
+        self._refresh()
+        folded = needle.lower()
+        return [hash_value for hash_value, display in self._cache.items() if folded in display.lower()]
+
     def refresh(self) -> None:
         """Force an immediate cache refresh from InfluxDB."""
         self._refresh(force=True)

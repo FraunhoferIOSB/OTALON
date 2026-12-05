@@ -12,6 +12,7 @@ InfluxDB/PG client management, async-ready interface). The current
 from __future__ import annotations
 
 import ast
+import bisect
 import ipaddress
 from datetime import datetime, timedelta
 from typing import Any, Sequence, cast
@@ -298,30 +299,55 @@ class TopologyService:
                 sid = int(sid_raw)
             except (ValueError, TypeError):
                 continue
+            projected = self._project_topology_device(row, interfaces_by_id.get(sid, []))
+            if projected is None:
+                continue
+            _sid, payload, ips, mac = projected
+            node_map[str(sid)] = payload
+            for ip in ips:
+                if ip:
+                    ip_index[str(ip)] = sid
+            if mac:
+                mac_index[str(mac)] = sid
 
-            vendor = str(row.get("vendor", "") or "").strip()
-            family = str(row.get("device_family", "") or "").strip()
-            dtype_name = str(row.get("device_type", "") or "").strip()
-            role = str(row.get("device_role", "") or "").strip()
-            description = str(row.get("description", "") or "").strip()
+        return node_map, ip_index, mac_index
 
-            ips: list[str] = []
-            mac = ""
-            for iface in interfaces_by_id.get(sid, []):
-                ip4 = iface.get("ipv4_address")
-                if ip4:
-                    ips.append(str(ip4))
-                if not mac and iface.get("mac_address"):
-                    mac = _normalize_mac(str(iface["mac_address"]))
+    @staticmethod
+    def _project_topology_device(
+        row: dict[str, Any], interfaces: list[dict[str, Any]]
+    ) -> tuple[int, dict[str, Any], list[str], str] | None:
+        """Apply the graph's established device/interface projection to one row."""
+        sid_raw = row.get("id")
+        if sid_raw is None:
+            return None
+        try:
+            sid = int(sid_raw)
+        except (ValueError, TypeError):
+            return None
 
-            display_name = family or dtype_name or vendor
-            alias = vendor if family else ""
+        vendor = str(row.get("vendor", "") or "").strip()
+        family = str(row.get("device_family", "") or "").strip()
+        dtype_name = str(row.get("device_type", "") or "").strip()
+        role = str(row.get("device_role", "") or "").strip()
+        description = str(row.get("description", "") or "").strip()
 
-            ip_first = ips[0] if ips else ""
-            dtype = classify_device_type(dtype_name or role)
-            label = _node_label(display_name, alias, dtype_name, ip_first, mac)
+        ips: list[str] = []
+        mac = ""
+        for iface in interfaces:
+            ip4 = iface.get("ipv4_address")
+            if ip4:
+                ips.append(str(ip4))
+            if not mac and iface.get("mac_address"):
+                mac = _normalize_mac(str(iface["mac_address"]))
 
-            node_map[str(sid)] = {
+        display_name = family or dtype_name or vendor
+        alias = vendor if family else ""
+        ip_first = ips[0] if ips else ""
+        dtype = classify_device_type(dtype_name or role)
+        label = _node_label(display_name, alias, dtype_name, ip_first, mac)
+        return (
+            sid,
+            {
                 "id": str(sid),
                 "label": label,
                 "type": dtype,
@@ -336,15 +362,136 @@ class TopologyService:
                     "mac": mac,
                     "ip4": ips,
                 },
+            },
+            ips,
+            mac,
+        )
+
+    @staticmethod
+    def _topology_endpoint_keys(ucis: Sequence[str]) -> tuple[set[str], set[str]]:
+        ips: set[str] = set()
+        macs: set[str] = set()
+        for uci in ucis or []:
+            src_mac, dst_mac, _vlan, _ip_proto, src_ip, dst_ip, *_rest = parse_uci(str(uci))
+            ips.update(str(value or "").strip() for value in (src_ip, dst_ip) if str(value or "").strip())
+            macs.update(_normalize_mac(value) for value in (src_mac, dst_mac) if _normalize_mac(value))
+        return ips, macs
+
+    def _load_topology_candidates(
+        self, ips: set[str], macs: set[str]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, int], bool]:
+        node_map: dict[str, dict[str, Any]] = {}
+        ip_index: dict[str, int] = {}
+        mac_index: dict[str, int] = {}
+        owned_keys: dict[int, int] = {}
+
+        def claim(index: dict[str, int], key: str, sid: int) -> None:
+            previous = index.get(key)
+            if previous is not None:
+                remaining = owned_keys.get(previous, 0) - 1
+                if remaining > 0:
+                    owned_keys[previous] = remaining
+                else:
+                    owned_keys.pop(previous, None)
+                    node_map.pop(str(previous), None)
+            index[key] = sid
+            owned_keys[sid] = owned_keys.get(sid, 0) + 1
+
+        try:
+            batches = self._pg.iter_topology_candidate_devices(sorted(ips), sorted(macs))
+            for rows, interfaces_by_id in batches:
+                for row in rows:
+                    sid_raw = row.get("id")
+                    if sid_raw is None:
+                        continue
+                    try:
+                        sid = int(sid_raw)
+                    except (ValueError, TypeError):
+                        continue
+                    projected = self._project_topology_device(row, interfaces_by_id.get(sid, []))
+                    if projected is None:
+                        continue
+                    _sid, payload, station_ips, primary_mac = projected
+                    for ip in station_ips:
+                        if ip in ips and sid > ip_index.get(ip, -1):
+                            claim(ip_index, ip, sid)
+                    if primary_mac in macs and sid > mac_index.get(primary_mac, -1):
+                        claim(mac_index, primary_mac, sid)
+                    if owned_keys.get(sid, 0) > 0:
+                        node_map[str(sid)] = payload
+        except Exception as exc:
+            logger.error("Topology candidate stream failed; using empty indexes: {}", exc)
+            return {}, {}, {}, True
+        return node_map, ip_index, mac_index, False
+
+    def _load_topology_inventory_top_k(
+        self,
+        unresolved_nodes: dict[str, dict[str, Any]],
+        edges: dict[tuple[str, str], dict[str, Any]],
+        node_anoms: dict[int, bool],
+        edge_patterns: list[str],
+        node_limit: int,
+        show_unresolved: bool,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Stream fallback inventory while retaining only the stable visible top-k."""
+        limit = max(node_limit, 0)
+        top_nodes: list[tuple[tuple[int, str, int], dict[str, Any]]] = []
+        population_count = 0
+
+        def retain(payload: dict[str, Any], ordinal: int) -> None:
+            key = (0 if payload.get("isAnomaly") else 1, str(payload.get("label", "")).lower(), ordinal)
+            if limit:
+                bisect.insort(top_nodes, (key, payload))
+                if len(top_nodes) > limit:
+                    top_nodes.pop()
+
+        try:
+            batches = self._pg.iter_topology_inventory_batches()
+            self._mark_anomalies({}, unresolved_nodes, edges, node_anoms, edge_patterns)
+            anomalous_endpoints = {
+                str(endpoint)
+                for (_source, _target), edge in edges.items()
+                if edge.get("is_anomaly")
+                for endpoint in (edge.get("source"), edge.get("target"))
             }
+            for rows, interfaces_by_id in batches:
+                batch_nodes: dict[str, dict[str, Any]] = {}
+                for row in rows:
+                    sid_raw = row.get("id")
+                    if sid_raw is None:
+                        continue
+                    try:
+                        sid = int(sid_raw)
+                    except (ValueError, TypeError):
+                        continue
+                    projected = self._project_topology_device(row, interfaces_by_id.get(sid, []))
+                    if projected is not None:
+                        payload = projected[1]
+                        payload["isAnomaly"] = bool(node_anoms.get(sid, False) or str(sid) in anomalous_endpoints)
+                        batch_nodes[str(sid)] = payload
+                for row in rows:
+                    sid_raw = row.get("id")
+                    if sid_raw is None:
+                        continue
+                    try:
+                        sid = int(sid_raw)
+                    except (ValueError, TypeError):
+                        continue
+                    batch_payload = batch_nodes.get(str(sid))
+                    if batch_payload is not None:
+                        retain(batch_payload, population_count)
+                        population_count += 1
+        except Exception as exc:
+            logger.error("Topology fallback inventory stream failed; discarding partial inventory: {}", exc)
+            top_nodes = []
+            population_count = 0
+            self._mark_anomalies({}, unresolved_nodes, edges, node_anoms, edge_patterns)
 
-            for ip in ips:
-                if ip:
-                    ip_index[str(ip)] = sid
-            if mac:
-                mac_index[str(mac)] = sid
-
-        return node_map, ip_index, mac_index
+        if show_unresolved:
+            for index, payload in enumerate(unresolved_nodes.values()):
+                retain(payload, population_count + index)
+            population_count += len(unresolved_nodes)
+        return [payload for _key, payload in top_nodes], population_count
 
     def _list_ucis_between(self, start: datetime, stop: datetime) -> list[str]:
         """Query distinct UCI strings from InfluxDB for a time range.
@@ -591,12 +738,11 @@ class TopologyService:
         """Build the full topology graph for a time range.
 
         Steps:
-        1. Load stations from PostgreSQL
-        2. List UCIs from InfluxDB for the time range
+        1. List UCIs from InfluxDB for the time range
+        2. Resolve only matching station candidates from PostgreSQL
         3. Map UCIs to edges and unresolved nodes
-        4. Optionally load and mark anomaly data
-        5. Deterministically sort and truncate to *node_limit*
-        6. Build and return the topology graph dict
+        4. Use bounded full-inventory streaming only when no endpoints resolve
+        5. Optionally load and mark anomaly data, then build the graph dict
 
         Args:
             start: Range start in local time.
@@ -610,13 +756,19 @@ class TopologyService:
             ``edges``, and ``meta`` keys.
         """
         try:
-            node_map, ip_index, mac_index = self._load_stations()
             ucis = self._list_ucis_between(start, stop)
+            endpoint_ips, endpoint_macs = self._topology_endpoint_keys(ucis)
+            node_map, ip_index, mac_index, candidate_failed = self._load_topology_candidates(
+                endpoint_ips,
+                endpoint_macs,
+            )
             unresolved_nodes, edges = self._map_ucis_to_edges(ucis, ip_index, mac_index)
 
             if include_anomalies:
                 node_anoms, edge_patterns = self._load_anomaly_sets(start, stop)
-                self._mark_anomalies(node_map, unresolved_nodes, edges, node_anoms, edge_patterns)
+            else:
+                node_anoms, edge_patterns = {}, []
+            self._mark_anomalies(node_map, unresolved_nodes, edges, node_anoms, edge_patterns)
         except Exception as exc:
             logger.error("build_graph failed primary data retrieval: {}", exc)
             return TopologyGraph(
@@ -631,24 +783,13 @@ class TopologyService:
                 used_ids.add(str(src_id))
             if str(dst_id).isdigit():
                 used_ids.add(str(dst_id))
-        keep_ids = used_ids if used_ids else set(node_map.keys())
 
-        nodes: list[dict[str, Any]] = []
-        for _sid, payload in node_map.items():
-            if payload["id"] not in keep_ids:
-                continue
-            nodes.append(
-                {
-                    "id": payload["id"],
-                    "label": payload["label"],
-                    "type": payload.get("type", DEVICE_TYPE_OTHER),
-                    "isAnomaly": bool(payload.get("isAnomaly", False)),
-                    "meta": dict(payload.get("meta", {})),
-                }
-            )
-
-        if show_unresolved:
-            for _key, payload in unresolved_nodes.items():
+        if used_ids:
+            nodes = []
+            for sid in sorted(node_map, key=int):
+                if sid not in used_ids:
+                    continue
+                payload = node_map[sid]
                 nodes.append(
                     {
                         "id": payload["id"],
@@ -659,10 +800,50 @@ class TopologyService:
                     }
                 )
 
-        nodes = self._sort_nodes_deterministic(nodes)
-        truncated = len(nodes) > node_limit
+            if show_unresolved:
+                for _key, payload in unresolved_nodes.items():
+                    nodes.append(
+                        {
+                            "id": payload["id"],
+                            "label": payload["label"],
+                            "type": payload.get("type", DEVICE_TYPE_OTHER),
+                            "isAnomaly": bool(payload.get("isAnomaly", False)),
+                            "meta": dict(payload.get("meta", {})),
+                        }
+                    )
+            nodes = self._sort_nodes_deterministic(nodes)
+            truncated = len(nodes) > node_limit
+            if truncated:
+                nodes = nodes[:node_limit]
+        elif candidate_failed:
+            nodes = []
+            if show_unresolved:
+                nodes.extend(
+                    {
+                        "id": payload["id"],
+                        "label": payload["label"],
+                        "type": payload.get("type", DEVICE_TYPE_OTHER),
+                        "isAnomaly": bool(payload.get("isAnomaly", False)),
+                        "meta": dict(payload.get("meta", {})),
+                    }
+                    for payload in unresolved_nodes.values()
+                )
+            nodes = self._sort_nodes_deterministic(nodes)
+            truncated = len(nodes) > node_limit
+            if truncated:
+                nodes = nodes[:node_limit]
+        else:
+            nodes, eligible_count = self._load_topology_inventory_top_k(
+                unresolved_nodes,
+                edges,
+                node_anoms,
+                edge_patterns,
+                node_limit,
+                show_unresolved,
+            )
+            truncated = eligible_count > node_limit
+
         if truncated:
-            nodes = nodes[:node_limit]
             visible_ids = {n["id"] for n in nodes}
             edges = {
                 k: v for k, v in edges.items() if v.get("source") in visible_ids and v.get("target") in visible_ids

@@ -644,7 +644,7 @@
           <q-card v-if="cardMode === 'full'" flat bordered class="bound-card total"
             ><q-card-section
               ><div class="text-caption">Active series in interval</div>
-              <div class="bound-number">{{ statusCounts.total }}</div>
+              <div class="bound-number">{{ statusCount('total') }}</div>
               <div class="text-caption text-muted">status computed against this set</div></q-card-section
             ></q-card
           >
@@ -665,13 +665,13 @@
                   {{ item.label }}
                   <q-badge v-if="activeStates.has(item.state)" outline color="primary" label="filter on" />
                 </div>
-                <div class="bound-number">{{ statusCounts[item.state] }}</div>
+                <div class="bound-number">{{ statusCount(item.state) }}</div>
                 <div class="text-caption text-muted">{{ item.description }}</div></q-card-section
               >
             </q-card>
           </template>
           <div v-if="cardMode === 'compact'" class="bound-summary-strip" data-test="compact-summary-strip">
-            <span class="bound-summary-total">{{ statusCounts.total }} active series</span>
+            <span class="bound-summary-total">{{ statusCount('total') }} active series</span>
             <button
               v-for="item in statusCardItems"
               :key="item.state"
@@ -682,9 +682,13 @@
               @click="toggleStatus(item.state)"
             >
               <span>{{ item.label }}</span
-              ><b>{{ statusCounts[item.state] }}</b>
+              ><b>{{ statusCount(item.state) }}</b>
             </button>
           </div>
+        </div>
+        <div class="sr-only" aria-live="polite" data-test="global-summary-total">{{ globalSummaryText }}</div>
+        <div v-if="store.boundedReviewSummaryError" role="alert" data-test="global-summary-error" class="text-negative">
+          {{ store.boundedReviewSummaryError }}
         </div>
         <div class="row q-col-gutter-sm q-mb-md">
           <q-select
@@ -728,6 +732,31 @@
             data-test="bound-search"
           />
         </div>
+        <div class="row items-center q-gutter-sm q-mb-sm" role="group" aria-label="Bound Review presentation">
+          <q-option-group
+            v-model="boundReviewModeSelection"
+            type="radio"
+            inline
+            :options="[{ label: 'Series', value: 'flat' }, { label: 'Module × state', value: 'groups' }]"
+            data-test="bound-review-mode"
+          />
+          <q-select
+            v-if="store.boundedReviewMode === 'flat'"
+            v-model="boundPageSizeSelection"
+            :options="[25, 50, 100, 250]"
+            outlined
+            dense
+            emit-value
+            label="Rows per page"
+            aria-label="Rows per page"
+            data-test="bound-page-size"
+            @update:model-value="setBoundPageSize"
+          />
+          <span v-if="selectedBoundedOffPage" class="text-caption text-muted" data-test="selected-off-page">
+            Selected series is not on this page. Its exact selection and review remain open.
+          </span>
+        </div>
+        <div class="sr-only" aria-live="polite" data-test="global-summary-total">{{ globalSummaryText }}</div>
         <div v-if="range === 'custom'" class="row q-col-gutter-sm q-mb-md items-center">
           <q-input
             v-model="customFrom"
@@ -752,18 +781,22 @@
           </div>
         </div>
         <q-table
+          v-if="store.boundedReviewMode === 'flat'"
           flat
           bordered
           :rows="boundRows"
           :columns="boundColumns"
           row-key="rowKey"
           :dense="density === 'dense'"
-          :loading="store.loading"
+          :loading="store.boundedReviewPageLoading"
           :pagination="boundPagination"
-          :rows-per-page-options="[0]"
+          :rows-per-page-options="[25, 50, 100, 250]"
+          :rows-number="store.boundedReviewPage?.total ?? 0"
+          :pagination-rows-number="store.boundedReviewPage?.total ?? 0"
           binary-state-sort
           data-test="bound-review-table"
-          @row-click="(_evt: unknown, row: BoundReviewItem) => openBound(row)"
+          @row-click="(_evt: unknown, row: BoundReviewSeriesSummary) => openBound(row)"
+          @request="onBoundTableRequest"
         >
           <template #body-cell-module="props"
             ><q-td :props="props" data-test="bound-module-cell">
@@ -773,7 +806,7 @@
           >
           <template #body-cell-state="props">
             <q-td :props="props">
-              <CdStateBadge :kind="stateBadgeKind(props.row.state)" :label="props.row.state" />
+              <CdStateBadge :kind="stateBadgeKind(props.row.state)" :label="displayBoundState(props.row.state)" />
             </q-td>
           </template>
           <template #body-cell-series_id="props"
@@ -788,28 +821,80 @@
                 {{ props.row.series_id }}
               </div>
               <div v-if="density !== 'dense'" class="text-caption text-muted">
-                {{ props.row.affected_features?.length ?? 0 }} affected features
+                {{ props.row.affected_features.length }} affected features
               </div></q-td
             ></template
           >
-          <template #body-cell-last_event="props"
+          <template #body-cell-event_count="props"
             ><q-td :props="props"
-              >{{ formatDate(props.row.last_event) }}
-              <div v-if="density !== 'dense'" class="text-caption text-muted">
-                {{ eventCount(props.row) }} event(s) in interval
-              </div></q-td
+              >{{ compactEventCount(props.row) }} event(s) in interval</q-td
+            ></template
+          >
+          <template #body-cell-latest_event_ts="props"
+            ><q-td :props="props">{{ formatDate(props.row.latest_event_ts) }}</q-td
             ></template
           >
           <template #no-data
             ><div class="q-pa-xl text-center text-muted">
               {{
-                activeStates.size === 0
+                store.boundedReviewQuery.states?.length === 0
                   ? 'No states selected. Select a State to show matching series.'
                   : 'No series match filters. Enable OK or widen interval to inspect more data.'
               }}
             </div></template
           >
         </q-table>
+        <div v-else class="bounded-review-groups" data-test="bound-review-groups">
+          <div v-if="store.boundedReviewGroupsLoading" role="status">Loading module and state groups…</div>
+          <div v-else-if="store.boundedReviewGroupsError" role="alert">{{ store.boundedReviewGroupsError }}</div>
+          <div v-else-if="store.boundedReviewQuery.states?.length === 0" class="q-pa-xl text-center text-muted">
+            No states selected. Select a State to show matching groups.
+          </div>
+          <div v-else-if="!boundGroups.length" class="q-pa-xl text-center text-muted">
+            {{ store.boundedReviewQuery.states?.length === 0 ? 'No states selected.' : 'No groups match filters.' }}
+          </div>
+          <section v-for="group in boundGroups" :key="JSON.stringify([group.module, group.state])" class="bound-group">
+            <button
+              type="button"
+              class="bound-group__toggle"
+              :aria-expanded="isExpandedGroup(group)"
+              :aria-label="`${friendlyModuleLabel(group.module)} ${group.state}, ${group.series_count} series`"
+              @click="toggleBoundGroup(group)"
+            >
+              <span>{{ friendlyModuleLabel(group.module) }} · {{ group.state }}</span>
+              <span>{{ group.series_count }} series · {{ group.event_count }} events</span>
+            </button>
+            <div v-if="isExpandedGroup(group)" class="bound-group__child" data-test="bound-group-child">
+              <div v-if="store.boundedReviewChildLoading" role="status">Loading series…</div>
+              <div v-else-if="store.boundedReviewChildError" role="alert">{{ store.boundedReviewChildError }}</div>
+              <div v-else-if="!store.boundedReviewChildPage" role="status">Loading series…</div>
+              <q-table
+                flat
+                bordered
+                :rows="childBoundRows"
+                :columns="boundColumns"
+                row-key="rowKey"
+                :dense="density === 'dense'"
+                :loading="store.boundedReviewChildLoading"
+                :pagination="childBoundPagination"
+                :rows-per-page-options="[25, 50, 100, 250]"
+                :pagination-rows-number="store.boundedReviewChildPage?.total ?? 0"
+                :rows-number="store.boundedReviewChildPage?.total ?? 0"
+                binary-state-sort
+                data-test="bound-review-child-table"
+                @row-click="(_evt: unknown, row: BoundReviewSeriesSummary) => openBound(row)"
+                @request="onBoundChildTableRequest"
+              >
+                <template #body-cell-module="props"><q-td :props="props">{{ friendlyModuleLabel(props.row.module) }}</q-td></template>
+                <template #body-cell-state="props"><q-td :props="props"><CdStateBadge :kind="stateBadgeKind(props.row.state)" :label="displayBoundState(props.row.state)" /></q-td></template>
+                <template #body-cell-series_id="props"><q-td :props="props"><span class="series-id">{{ props.row.series_display ?? props.row.series_id }}</span></q-td></template>
+                <template #body-cell-event_count="props"><q-td :props="props">{{ compactEventCount(props.row) }}</q-td></template>
+                <template #body-cell-latest_event_ts="props"><q-td :props="props">{{ formatDate(props.row.latest_event_ts) }}</q-td></template>
+                <template #no-data><div class="q-pa-md text-muted">No series in this group.</div></template>
+              </q-table>
+            </div>
+          </section>
+        </div>
         <q-drawer
           v-model="boundDialog"
           side="right"
@@ -822,17 +907,18 @@
           <div class="drawer-shell">
             <div class="drawer-head">
               <div class="row items-center no-wrap drawer-head-line">
-                <CdStateBadge :kind="stateBadgeKind(selectedBound?.state ?? '')" :label="selectedBound?.state ?? ''" />
-                <span class="series-id drawer-series" :title="selectedBound?.series_id">{{
-                  selectedBound?.series_display ?? selectedBound?.series_id
+                <CdStateBadge v-if="selectedBound" :kind="stateBadgeKind(selectedBound.state)" :label="displayBoundState(selectedBound.state)" />
+                <span class="series-id drawer-series" :title="selectedBound?.series_id ?? store.boundedReviewSelection?.series_id">{{
+                  selectedBound?.series_display ?? selectedBound?.series_id ?? store.boundedReviewSelection?.series_id
                 }}</span>
                 <q-btn flat round icon="close" aria-label="Close drawer" @click="boundDialog = false" />
               </div>
             </div>
             <q-tabs v-model="drawerTab" dense no-caps align="justify" active-color="primary" indicator-color="primary"
-              ><q-tab name="overview" label="Overview" /><q-tab name="features" label="Features & Chart" /><q-tab
+              ><q-tab name="overview" label="Overview" :disable="!selectedBound" /><q-tab name="features" label="Features & Chart" :disable="!selectedBound" /><q-tab
                 name="correct"
                 label="Correct"
+                :disable="!selectedBound"
             /></q-tabs>
             <q-separator />
             <div
@@ -852,16 +938,26 @@
                     <span>Status priority</span><b>{{ selectedBound?.state }}</b>
                   </div>
                   <div class="drawer-kpi-tile">
-                    <span>Events in interval</span><b>{{ selectedBound ? eventCount(selectedBound) : 0 }}</b>
+                    <span>Events in interval</span><b>{{ selectedDetailCurrent ? eventCount(selectedBound!) : 'Loading' }}</b>
                   </div>
                   <div class="drawer-kpi-tile">
-                    <span>Affected features</span><b>{{ selectedBound?.affected_features?.length ?? 0 }}</b>
+                    <span>Affected features</span><b>{{ selectedDetailCurrent ? selectedBound?.affected_features?.length ?? 0 : 'Loading' }}</b>
                   </div>
                   <div class="drawer-kpi-tile">
                     <span>Last trained</span><b>{{ formatDate(selectedBound?.last_trained_at ?? null) }}</b>
                   </div>
                 </div>
                 <div class="text-overline overview-pane__label">Event timeline</div>
+                <div v-if="store.boundedReviewDetailLoading" class="text-muted" role="status" data-test="bound-detail-loading">Loading exact series detail…</div>
+                <div v-else-if="store.boundedReviewDetailError" class="text-negative" role="alert">{{ store.boundedReviewDetailError }}</div>
+              <div v-if="store.boundedReviewEventsLoading" class="text-muted" role="status">Loading events…</div>
+              <div v-else-if="store.boundedReviewEventsError" class="text-negative" role="alert">{{ store.boundedReviewEventsError }}</div>
+              <div v-else-if="selectedBoundedNoEvents" class="text-muted" data-test="bound-no-events">No events in selected interval.</div>
+                <div v-if="store.boundedReviewEvents && store.boundedReviewEvents.total > 0" class="row items-center q-gutter-sm" data-test="bound-event-pagination">
+                  <q-btn flat dense label="Previous events" :disable="store.boundedReviewEvents.offset === 0" @click="pageBoundEvents(-1)" />
+                  <span>Events {{ store.boundedReviewEvents.offset + 1 }}–{{ Math.min(store.boundedReviewEvents.offset + store.boundedReviewEvents.items.length, store.boundedReviewEvents.total) }} of {{ store.boundedReviewEvents.total }}</span>
+                  <q-btn flat dense label="Next events" :disable="!store.boundedReviewEvents.has_more" @click="pageBoundEvents(1)" />
+                </div>
                 <ul class="timeline-list" data-test="overview-timeline">
                   <li
                     v-for="(event, index) in timelineEvents"
@@ -870,13 +966,13 @@
                     data-test="timeline-row"
                   >
                     <span class="timeline-row__ts">{{ formatDate(event.ts) }}</span>
-                    <CdStateBadge :kind="stateBadgeKind(event.type)" :label="event.type" />
+                    <CdStateBadge :kind="stateBadgeKind(event.type)" :label="displayBoundState(event.type)" />
                     <span v-if="event.features.length" class="timeline-row__feat" :title="event.features.join(', ')">{{
                       event.features.join(', ')
                     }}</span>
                     <span v-else class="timeline-row__feat text-muted">no per-feature detail recorded</span>
                   </li>
-                  <li v-if="!timelineEvents.length" class="timeline-row text-muted">No events in selected interval.</li>
+                  <li v-if="!timelineEvents.length && !store.boundedReviewSelection" class="timeline-row text-muted">No events in selected interval.</li>
                 </ul>
               </div>
               <div v-else-if="drawerTab === 'features'">
@@ -906,7 +1002,7 @@
                       <td>{{ feature }}</td>
                       <td>{{ boundValue(feature, 'lower') }}</td>
                       <td>{{ boundValue(feature, 'upper') }}</td>
-                      <td>{{ selectedHasBounds ? featureViolationCount(feature) : 'No bound violations' }}</td>
+                      <td>{{ !selectedDetailCurrent ? 'Loading' : selectedHasBounds ? featureViolationCount(feature) : 'No bound violations' }}</td>
                     </tr>
                     <tr v-if="!detailFeatures.length">
                       <td colspan="4">No feature-level bound data returned.</td>
@@ -1808,14 +1904,17 @@ import {
   friendlyReadinessLabel,
   rangeToWindow,
   useDetectionStore,
-  type BoundReviewItem,
-  type BoundReviewTimelineEvent,
-  type BoundsCorrectionPreview,
-  type BoundsEnvelope,
-  type BoundSuggestionResponse,
-  type TimeRangeKey,
-  type TimeseriesBoundPoint,
-  type TrainingWindowStatus,
+} from '~/stores/detectionStore'
+import type {
+  BoundReviewBounds,
+  BoundReviewItem,
+  BoundReviewTimelineEvent,
+  BoundsCorrectionPreview,
+  BoundsEnvelope,
+  BoundSuggestionResponse,
+  TimeRangeKey,
+  TimeseriesBoundPoint,
+  TrainingWindowStatus,
 } from '~/stores/detectionStore'
 import {
   RhythmCorrectionConflictError,
@@ -1824,6 +1923,14 @@ import {
   type RhythmModuleFilter,
 } from '~/stores/rhythmReviewStore'
 import type {
+  BoundReviewGlobalSummary,
+  BoundReviewGroupSummary,
+  BoundReviewModule,
+  BoundReviewQuery,
+  BoundReviewSelection,
+  BoundReviewSeriesSummary,
+  BoundReviewSort,
+  BoundReviewState,
   EffectiveFactor,
   FrequencyEventRecord,
   FrequencyOverridePayload,
@@ -1885,7 +1992,44 @@ const gateStatus = computed(() => runtimeGates.status.value)
 const gateChanged = computed(() => runtimeGates.changed.value)
 const boundDialog = ref(false)
 const selectedBound = ref<BoundReviewItem | null>(null)
-const boundModule = ref<string | null>(null)
+const boundPageSize = ref<25 | 50 | 100 | 250>(50)
+function setBoundPageSize(value: unknown): void {
+  if (value === 25 || value === 50 || value === 100 || value === 250) boundPageSize.value = value
+}
+const BOUND_REVIEW_MODULES: readonly BoundReviewModule[] = ['conn', 'mac_traffic', 'proto_traffic']
+/** Narrow an untyped module string to the producer module enum; unknown values yield null. */
+function toBoundModule(value: unknown): BoundReviewModule | null {
+  return BOUND_REVIEW_MODULES.find((module) => module === value) ?? null
+}
+/** Exact (module, series_id) selection tuple for a compact or drawer row, or null for a non-producer module. */
+function boundSelectionOf(row: { module: string; series_id: string }): BoundReviewSelection | null {
+  const module = toBoundModule(row.module)
+  return module === null ? null : { module, series_id: row.series_id }
+}
+/** Narrow one nested `current_bounds` side from the detail producer (`unknown` records) to numeric/null bounds. */
+function boundValueMap(value: unknown): Record<string, number | null> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  return Object.fromEntries(
+    Object.entries(value).map(([feature, bound]) => [feature, typeof bound === 'number' && Number.isFinite(bound) ? bound : null]),
+  )
+}
+function boundsFromDetail(current: unknown): BoundReviewBounds {
+  const record = typeof current === 'object' && current !== null ? (current as Record<string, unknown>) : {}
+  return { lower_bounds: boundValueMap(record.lower_bounds), upper_bounds: boundValueMap(record.upper_bounds) }
+}
+const boundModule = ref<BoundReviewModule | null>(null)
+const boundReviewMode = computed({
+  get: () => store.boundedReviewMode,
+  set: (mode: 'flat' | 'groups') => void store.setBoundedReviewMode(mode),
+})
+const boundReviewModeSelection = computed<string>({
+  get: () => boundReviewMode.value,
+  set: (mode) => { boundReviewMode.value = mode === 'groups' ? 'groups' : 'flat' },
+})
+const boundPageSizeSelection = computed<number>({
+  get: () => boundPageSize.value,
+  set: (size) => setBoundPageSize(size),
+})
 const range = ref<TimeRangeKey | 'custom'>('24h')
 const search = ref('')
 const reason = ref('')
@@ -1900,6 +2044,7 @@ const previewError = ref<string | null>(null)
 const proposed = ref<Record<string, { lower: number | null; upper: number | null }>>({})
 const customFrom = ref('')
 const customTo = ref('')
+let boundSearchTimer: ReturnType<typeof setTimeout> | undefined
 const density = ref<'standard' | 'dense'>('dense')
 const cardMode = ref<'full' | 'compact' | 'hidden'>('full')
 const displaySettingsOpen = ref(false)
@@ -1928,7 +2073,7 @@ const classifierIntervals = reactive([{ start: '', end: '' }])
 // Assets / Protocols while `boundModule` still stores the raw module value (or
 // null for All). Raw strings under `emit-value map-options` show the raw value
 // as the field text and are not valid readable map-options input (CAPTURE 32).
-const moduleOptions: Array<{ label: string; value: string | null }> = [
+const moduleOptions: Array<{ label: string; value: BoundReviewModule | null }> = [
   { label: 'All', value: null },
   { label: friendlyModuleLabel('conn'), value: 'conn' },
   { label: friendlyModuleLabel('mac_traffic'), value: 'mac_traffic' },
@@ -2557,40 +2702,28 @@ watch(tab, (value) => {
     void rhythm.loadFleet(rhythmModule.value, rhythmFleetSince())
 })
 
-const STATE_ORDER: Record<string, number> = { NoBounds: 0, BoundViolation: 1, Violation: 1, OK: 2 }
+type BoundReviewRow = BoundReviewSeriesSummary & { rowKey: string }
 const boundColumns = [
-  {
-    name: 'module',
-    label: 'Module',
-    // Sort by the friendly label (Assets/Connections/Protocols) so the column
-    // orders the way it reads. The raw `module` stays the canonical value on
-    // the row for requests, row identity and mutations (CAPTURE 32); only the
-    // rendered cell (body-cell-module) and this sort key are friendly.
-    field: (row: BoundReviewItem): string => friendlyModuleLabel(row.module),
-    sortable: true,
-  },
+  { name: 'module', label: 'Module', field: 'module', sortable: true },
   { name: 'series_id', label: 'Series', field: 'series_id', sortable: true },
-  {
-    name: 'state',
-    label: 'State',
-    field: 'state',
-    sortable: true,
-    sort: (a: string, b: string): number => (STATE_ORDER[a] ?? 9) - (STATE_ORDER[b] ?? 9),
-  },
-  {
-    name: 'violation_count',
-    label: 'Events',
-    field: (row: BoundReviewItem): number => eventCount(row),
-    sortable: true,
-  },
-  {
-    name: 'last_event',
-    label: 'Last event',
-    field: (row: BoundReviewItem): string => row.latest_event_ts ?? row.last_event ?? '',
-    sortable: true,
-  },
+  { name: 'state', label: 'State', field: 'state', sortable: true },
+  { name: 'event_count', label: 'Events', field: 'event_count', sortable: true },
+  { name: 'latest_event_ts', label: 'Last event', field: 'latest_event_ts', sortable: true },
 ]
-const boundPagination = { sortBy: 'state', descending: false, rowsPerPage: 0 }
+const boundPagination = computed(() => ({
+  sortBy: store.boundedReviewQuery.sort ?? 'state',
+  descending: store.boundedReviewQuery.direction === 'desc',
+  page: Math.floor((store.boundedReviewQuery.offset ?? 0) / (store.boundedReviewQuery.limit ?? 50)) + 1,
+  rowsPerPage: store.boundedReviewQuery.limit ?? 50,
+  rowsNumber: store.boundedReviewPage?.total ?? 0,
+}))
+const childBoundPagination = computed(() => ({
+  sortBy: store.boundedReviewQuery.sort ?? 'state',
+  descending: store.boundedReviewQuery.direction === 'desc',
+  page: Math.floor(store.boundedReviewChildOffset / (store.boundedReviewQuery.limit ?? 50)) + 1,
+  rowsPerPage: store.boundedReviewQuery.limit ?? 50,
+  rowsNumber: store.boundedReviewChildPage?.total ?? 0,
+}))
 
 const densityOptions = [
   { label: 'Standard', value: 'standard' },
@@ -2601,49 +2734,136 @@ const cardModeOptions = [
   { label: 'Compact', value: 'compact' },
   { label: 'Hidden', value: 'hidden' },
 ]
-const statusCardItems = [
+type StatusCardState = 'NoBounds' | 'Violation' | 'OK'
+const statusCardItems: ReadonlyArray<{ state: StatusCardState; label: string; description: string; className: string }> = [
   { state: 'NoBounds', label: 'NoBounds', description: 'series without trained bounds', className: 'nob' },
   { state: 'Violation', label: 'Violation', description: 'bounded events in interval', className: 'vio' },
   { state: 'OK', label: 'OK', description: 'hidden by default', className: 'ok' },
 ]
+const globalSummaryText = computed(() => {
+  const summary = store.boundedReviewSummary as BoundReviewGlobalSummary | null
+  return summary
+    ? `Global total ${summary.total}; NoBounds ${summary.state_counts.NoBounds}; Violation ${summary.state_counts.BoundViolation}; OK ${summary.state_counts.OK}.`
+    : store.boundedReviewSummaryLoading ? 'Loading global summary.' : 'Global summary unavailable.'
+})
 
-function rowKeyOf(item: BoundReviewItem): string {
-  return `${item.module}:${item.series_id}:${item.feature}`
+function rowKeyOf(item: BoundReviewSeriesSummary): string {
+  return JSON.stringify([item.module, item.series_id])
 }
 
-const statusCounts = computed(() => {
-  const counts = { total: store.bounds.length, NoBounds: 0, Violation: 0, OK: 0 }
-  for (const item of store.bounds) {
-    const state = item.state === 'BoundViolation' ? 'Violation' : item.state
-    if (state in counts) counts[state as keyof typeof counts] += 1
-  }
-  return counts
+const selectedBoundedOffPage = computed(() => {
+  const selection = store.boundedReviewSelection
+  if (!selection) return false
+  const rows = store.boundedReviewMode === 'groups' && store.boundedReviewChildGroup
+    ? store.boundedReviewChildPage?.items ?? []
+    : store.boundedReviewPage?.items ?? []
+  const inPage = rows.some((row) => row.module === selection.module && row.series_id === selection.series_id)
+  const query = store.boundedReviewQuery
+  const filteredOut = (query.states !== undefined && !query.states.includes(store.boundedReviewDetail?.item.state ?? 'NoBounds')) ||
+    (query.module !== undefined && query.module !== selection.module)
+  return !inPage && (filteredOut || Boolean(store.boundedReviewPage || store.boundedReviewChildPage))
 })
-
-const boundRows = computed(() =>
-  store.bounds
-    .filter((item) => activeStates.value.has(item.state === 'BoundViolation' ? 'Violation' : item.state))
-    .map((item) => ({ ...item, rowKey: rowKeyOf(item) })),
-)
+// Known successful zero-event state. The accepted E1 store deliberately does not fetch events for an exact
+// detail with no events and leaves `boundedReviewEvents` null, so the empty state is derived from the current
+// exact detail (latest_event_ts null and zero full-window counts), never from an events envelope, and only
+// once detail and events are neither loading nor failed.
+const selectedBoundedNoEvents = computed(() => {
+  const detail = store.boundedReviewDetail
+  const selection = store.boundedReviewSelection
+  return Boolean(
+    detail && selection && detail.item.module === selection.module && detail.item.series_id === selection.series_id &&
+    detail.item.latest_event_ts === null && detail.item.violation_count === 0 && detail.item.nobounds_count === 0 &&
+    !store.boundedReviewDetailLoading && !store.boundedReviewDetailError &&
+    !store.boundedReviewEventsLoading && !store.boundedReviewEventsError,
+  )
+})
+const selectedDetailCurrent = computed(() => {
+  const selection = store.boundedReviewSelection
+  const detail = store.boundedReviewDetail
+  if (!selection) return selectedBound.value !== null
+  return Boolean(
+    detail && detail.item.module === selection.module && detail.item.series_id === selection.series_id &&
+    !store.boundedReviewDetailLoading && !store.boundedReviewDetailError,
+  )
+})
 
 /**
- * The API `state` query derives from `activeStates`. A single selected state is
- * pushed to the server (mapping the UI `Violation` label onto canonical
- * `BoundViolation`); multiple selections fetch all rows and let the client
- * filter the union (B-F1).
+ * Producer event count for one series. The producer's `violation_count` already includes NoBounds events
+ * (NoBounds rows carry violation_count == nobounds_count and the SQL aggregates SUM(violation_count)), so
+ * adding `nobounds_count` would count every NoBounds event twice.
  */
-const apiBoundState = computed<string | null>(() => {
-  if (activeStates.value.size !== 1) return null
-  const only = [...activeStates.value][0] ?? null
-  return only === 'Violation' ? 'BoundViolation' : only
-})
+function compactEventCount(row: BoundReviewSeriesSummary): number {
+  return row.violation_count
+}
+
+function isExpandedGroup(group: BoundReviewGroupSummary): boolean {
+  return store.boundedReviewChildGroup?.module === group.module && store.boundedReviewChildGroup.state === group.state
+}
+
+function toggleBoundGroup(group: BoundReviewGroupSummary): void {
+  if (isExpandedGroup(group)) {
+    store.boundedReviewChildSeq += 1
+    store.boundedReviewChildGroup = null
+    store.boundedReviewChildPage = null
+    store.boundedReviewChildLoading = false
+    store.boundedReviewChildError = null
+    return
+  }
+  void store.loadBoundedReviewChild(group, 0)
+}
+
+function onBoundTableRequest(request: { pagination: { page: number; rowsPerPage: number; sortBy: string; descending: boolean } }): void {
+  const pagination = request.pagination
+  const sortMap: Record<string, BoundReviewSort> = {
+    state: 'state', module: 'module', series_id: 'series_id', event_count: 'event_count', latest_event_ts: 'latest_event_ts',
+  }
+  void store.setBoundedReviewQuery({
+    sort: sortMap[pagination.sortBy] ?? 'state',
+    direction: pagination.descending ? 'desc' : 'asc',
+    limit: (pagination.rowsPerPage || 50) as 25 | 50 | 100 | 250,
+    offset: Math.max(0, (pagination.page - 1) * (pagination.rowsPerPage || 50)),
+  })
+}
+
+function onBoundChildTableRequest(request: { pagination: { page: number; rowsPerPage: number } }): void {
+  const size = request.pagination.rowsPerPage || store.boundedReviewQuery.limit || 50
+  const offset = Math.max(0, (request.pagination.page - 1) * size)
+  store.boundedReviewChildOffset = offset
+  if (store.boundedReviewChildGroup) void store.loadBoundedReviewChild(store.boundedReviewChildGroup, offset)
+}
+
+function pageBoundEvents(direction: -1 | 1): void {
+  const page = store.boundedReviewEvents
+  if (!page) return
+  const offset = Math.max(0, page.offset + direction * page.limit)
+  if (direction < 0 || page.has_more) void store.loadBoundedReviewEvents(offset, page.limit)
+}
+
+const statusCount = (state: 'total' | StatusCardState): string | number => {
+  const summary: BoundReviewGlobalSummary | null = store.boundedReviewSummary
+  if (!summary) return store.boundedReviewSummaryLoading ? 'Loading…' : '—'
+  if (state === 'total') return summary.total
+  const canonical: BoundReviewState = state === 'Violation' ? 'BoundViolation' : state
+  return summary.state_counts[canonical]
+}
+const boundRows = computed<BoundReviewRow[]>(() => (store.boundedReviewVisibleRows as BoundReviewSeriesSummary[]).map((item) => ({
+  ...item,
+  event_count: compactEventCount(item),
+  rowKey: rowKeyOf(item),
+})))
+const boundGroups = computed(() => store.boundedReviewVisibleGroups as BoundReviewGroupSummary[])
+const childBoundRows = computed<BoundReviewRow[]>(() => (store.boundedReviewChildPage?.items ?? []).map((item) => ({
+  ...item,
+  event_count: compactEventCount(item),
+  rowKey: rowKeyOf(item),
+})))
 
 /**
  * Two-way proxy backing the State multi-select. Empty selection is explicit and
  * leaves the table in a truthful no-state-selected state.
  */
 const boundStateSelection = computed<string[]>({
-  get: () => [...activeStates.value],
+  get: () => activeStates.value.size ? [...activeStates.value] : [],
   set: (value) => {
     const selected = Array.isArray(value) ? value : value ? [value] : []
     activeStates.value = new Set(selected)
@@ -2670,30 +2890,18 @@ watch(
   { immediate: true },
 )
 const detailFeatures = computed(() => {
-  // Feature list truth order: real affected features first, then the current
-  // bound envelope keys, then the server-declared `available_features` module
-  // contract. The last fallback is what makes a NoBounds row (no affected
-  // features, empty envelope) still show its module's feature rows/charts
-  // (CAPTURE 36); without it `detailFeatures` was empty and no chart appeared.
-  if (selectedBound.value?.affected_features?.length) return selectedBound.value.affected_features
-  const boundKeys = Object.keys(selectedBound.value?.current_bounds?.lower_bounds ?? {})
+  // Feature list truth order comes from exact detail, never a compact row.
+  if (!selectedBound.value) return []
+  if (!selectedDetailCurrent.value) return []
+  if (selectedBound.value.affected_features?.length) return selectedBound.value.affected_features
+  const boundKeys = Object.keys(selectedBound.value.current_bounds?.lower_bounds ?? {})
   if (boundKeys.length) return boundKeys
   return selectedBound.value?.available_features ?? []
 })
-const timelineEvents = computed<BoundReviewTimelineEvent[]>(() => {
-  const events = selectedBound.value?.timeline_events
-  if (events?.length) return events
-  // Backward-compatible fallback: bare timestamps with no fabricated features.
-  return (selectedBound.value?.timeline ?? []).map((ts) => ({
-    ts,
-    type: selectedBound.value?.latest_event_type ?? selectedBound.value?.state ?? 'event',
-    features: [],
-  }))
-})
-const selectedHasBounds = computed(
-  () =>
-    selectedBound.value?.has_bounds ?? Object.keys(selectedBound.value?.current_bounds?.lower_bounds ?? {}).length > 0,
+const timelineEvents = computed<BoundReviewTimelineEvent[]>(() =>
+  store.boundedReviewEvents?.items.map((event) => ({ ts: event.ts, type: event.type, features: event.features })) ?? [],
 )
+const selectedHasBounds = computed(() => selectedBound.value?.has_bounds ?? false)
 const proposedFeatures = computed(() => Object.keys(proposed.value).sort())
 const correctionAction = computed<'expand' | 'replace' | 'create'>(() =>
   selectedHasBounds.value ? correctionMode.value : 'create',
@@ -2726,7 +2934,8 @@ const overviewText = computed(() => {
 })
 const reasonValid = computed(() => true)
 const canPreview = computed(() =>
-  Boolean(selectedBound.value && proposedFeatures.value.length && reasonValid.value && !proposedValidationError.value),
+  Boolean(selectedBound.value && proposedFeatures.value.length && reasonValid.value && !proposedValidationError.value &&
+    selectedDetailCurrent.value),
 )
 function currentPreviewKey(): string | null {
   const bound = selectedBound.value
@@ -2828,15 +3037,33 @@ function windowForChart(): { start: string; stop: string } {
   return rangeToWindow('7d')
 }
 
-watch([boundModule, activeStates, range, search, customFrom, customTo], () => {
+function boundedQueryPatch(searchText = search.value): Partial<BoundReviewQuery> {
   const window = currentWindow()
-  void store.filterBounds({
-    module: boundModule.value,
-    state: apiBoundState.value,
+  const selectedStates = [...activeStates.value].map((state) =>
+    state === 'Violation' ? 'BoundViolation' : state,
+  ) as BoundReviewState[]
+  return {
+    module: boundModule.value ?? undefined,
+    states: selectedStates,
     from: window.from,
     to: window.to,
-    q: search.value,
-  })
+    q: searchText,
+    limit: boundPageSize.value,
+  }
+}
+
+watch([boundModule, activeStates, range, customFrom, customTo, boundPageSize], () => {
+  void store.setBoundedReviewQuery(boundedQueryPatch())
+})
+watch(boundReviewMode, (mode) => {
+  if (mode !== store.boundedReviewMode) void store.setBoundedReviewMode(mode)
+})
+
+watch(search, (value) => {
+  if (boundSearchTimer) clearTimeout(boundSearchTimer)
+  boundSearchTimer = setTimeout(() => {
+    void store.setBoundedReviewQuery(boundedQueryPatch(value))
+  }, 250)
 })
 
 watch(
@@ -2880,12 +3107,20 @@ watch(correctionMode, () => {
 watch(proposed, resetPreview, { deep: true })
 
 watch(drawerTab, (value) => {
-  if (value === 'correct' && selectedBound.value && !selectedHasBounds.value && !proposedFeatures.value.length)
+  if (value === 'correct' && selectedBound.value && selectedDetailCurrent.value && !selectedHasBounds.value && !proposedFeatures.value.length)
     void suggestBounds()
 })
 
 watch(selectedBound, async (value) => {
-  boundDialog.value = value !== null
+  if (value) boundDialog.value = true
+  const selection = value ? boundSelectionOf(value) : null
+  if (
+    selection &&
+    (store.boundedReviewSelection?.module !== selection.module || store.boundedReviewSelection.series_id !== selection.series_id)
+  ) {
+    store.selectBoundedReviewSeries(selection)
+    void store.loadBoundedReviewDetail()
+  }
   reason.value = ''
   // Row changed → invalidate any in-flight/resolved preview so a slow response
   // for the previous row cannot be applied to this one (B3-F1).
@@ -2908,11 +3143,12 @@ watch(selectedBound, async (value) => {
   // is the first row actually rendered: affected → current bound → server
   // `available_features`. The final fallback auto-selects a feature for a
   // NoBounds row so its chart loads on open (CAPTURE 36).
-  selectedFeature.value =
+  selectedFeature.value = value ? (
     value?.affected_features?.[0] ??
     Object.keys(value?.current_bounds?.lower_bounds ?? {})[0] ??
     value?.available_features?.[0] ??
     null
+  ) : null
   // Invalidate any chart request from the previously selected row and clear the
   // plot; the initial fetch reuses the sequence-guarded refreshPlot (B-F3).
   plotSeq += 1
@@ -2921,6 +3157,49 @@ watch(selectedBound, async (value) => {
   if (!value || !selectedFeature.value) return
   await refreshPlot()
 })
+
+watch(
+  () => store.boundedReviewDetail,
+  (detail) => {
+    const selection = store.boundedReviewSelection
+    if (!detail || !selection || detail.item.module !== selection.module || detail.item.series_id !== selection.series_id)
+      return
+    const item = detail.item
+    const projected: BoundReviewItem = {
+      module: item.module,
+      series_id: item.series_id,
+      series_display: item.series_display,
+      feature: null,
+      state: item.state,
+      current_bounds: boundsFromDetail(detail.current_bounds),
+      lower: null,
+      upper: null,
+      violation_count: item.violation_count,
+      nobounds_count: item.nobounds_count,
+      event_count: item.violation_count,
+      last_event: item.latest_event_ts,
+      latest_event_ts: item.latest_event_ts,
+      latest_event_type: item.latest_event_type,
+      affected_features: item.affected_features,
+      available_features: detail.available_features,
+      timeline: [],
+      timeline_events: [],
+      has_bounds: item.has_bounds,
+      last_trained_at: item.last_trained_at,
+      ok: item.ok,
+    }
+    if (selectedBound.value?.module === projected.module && selectedBound.value.series_id === projected.series_id)
+      Object.assign(selectedBound.value, projected)
+    else selectedBound.value = projected
+  },
+)
+
+watch(
+  () => [store.boundedReviewQuery.from, store.boundedReviewQuery.to, store.boundedReviewQuery.since, store.boundedReviewQuery.module],
+  () => {
+    if (store.boundedReviewSelection && selectedBound.value) void store.loadBoundedReviewDetail()
+  },
+)
 
 watch(boundDialog, (open) => {
   // Closing the drawer via its close button leaves `selectedBound` set, so the
@@ -2935,17 +3214,6 @@ watch(boundDialog, (open) => {
   previewError.value = null
   previewLoading.value = false
 })
-
-function currentBoundParams(): Record<string, unknown> {
-  const window = currentWindow()
-  return {
-    module: boundModule.value,
-    state: apiBoundState.value,
-    from: window.from,
-    to: window.to,
-    q: search.value,
-  }
-}
 
 /**
  * Load the live runtime gates and mirror them into the readiness cards.
@@ -2963,17 +3231,33 @@ async function refreshRuntimeGates(): Promise<void> {
 onMounted(() => {
   operationsRefresh.register(
     async () => {
-      const refreshes: Array<Promise<void>> = [store.load(currentBoundParams())]
+      const refreshes: Array<Promise<void>> = [store.loadMetadata(), store.refreshBoundedReview()]
+      if (store.boundedReviewMode === 'groups' && store.boundedReviewChildGroup)
+        refreshes.push(store.loadBoundedReviewChild(store.boundedReviewChildGroup, store.boundedReviewChildOffset))
       if (tab.value === 'rhythm' && !rhythm.loading)
         refreshes.push(rhythm.loadFleet(rhythmModule.value, rhythmFleetSince()))
       await Promise.all(refreshes)
     },
     () => store.loading,
   )
+  store.boundedReviewQuery = {
+    ...store.boundedReviewQuery,
+    ...boundedQueryPatch(),
+    states: [...activeStates.value].map((state) =>
+      (state === 'Violation' ? 'BoundViolation' : state) as BoundReviewState,
+    ),
+    sort: 'state',
+    direction: 'asc',
+    offset: 0,
+    limit: 50,
+  }
   void operationsRefresh.refresh()
   void refreshRuntimeGates()
 })
-onUnmounted(operationsRefresh.unregister)
+onUnmounted(() => {
+  if (boundSearchTimer) clearTimeout(boundSearchTimer)
+  operationsRefresh.unregister()
+})
 usePolling(operationsRefresh.refresh, OPERATIONS_HEAVY_POLL_INTERVAL_MS)
 usePolling(refreshRuntimeGates, OPERATIONS_HEAVY_POLL_INTERVAL_MS)
 usePolling(() => store.reconcileTrainingStatus(), 5000)
@@ -3050,8 +3334,10 @@ function _trainingStatusLine(scope: 'bounds' | 'ml'): string | null {
 }
 
 function eventCount(item: BoundReviewItem): number {
-  if (item.timeline_events?.length) return item.timeline_events.length
-  return item.event_count ?? (item.violation_count + (item.nobounds_count ?? 0) || item.timeline.length)
+  return store.boundedReviewDetail?.item.module === item.module &&
+      store.boundedReviewDetail.item.series_id === item.series_id
+    ? store.boundedReviewDetail.item.violation_count
+    : item.event_count ?? item.violation_count
 }
 function stateBadgeKind(state: string): 'ok' | 'warn' | 'err' | 'muted' | 'info' {
   if (state === 'OK' || state === 'ready' || state === 'current') return 'ok'
@@ -3059,6 +3345,9 @@ function stateBadgeKind(state: string): 'ok' | 'warn' | 'err' | 'muted' | 'info'
   if (state === 'NoBounds' || state === 'failed' || state === 'no-data') return 'err'
   if (state === 'training') return 'info'
   return 'muted'
+}
+function displayBoundState(state: string): string {
+  return state === 'BoundViolation' ? 'Violation' : state
 }
 function toggleStatus(state: string): void {
   const next = new Set(activeStates.value)
@@ -3068,12 +3357,16 @@ function toggleStatus(state: string): void {
   // both derive from it, so nothing else needs updating here (B-F1).
   activeStates.value = next
 }
-function openBound(row: BoundReviewItem): void {
-  // Re-opening the same row (drawer previously closed via its button leaves
-  // `selectedBound` set) must still reopen the drawer, so open it explicitly
-  // rather than relying solely on the selection watcher.
-  selectedBound.value = row
+function openBound(row: BoundReviewSeriesSummary | BoundReviewItem): void {
+  const selection = boundSelectionOf(row)
+  if (!selection) return
+  const sameCurrent = selectedBound.value?.module === selection.module && selectedBound.value.series_id === selection.series_id
+  const sameSelection = store.boundedReviewSelection?.module === selection.module && store.boundedReviewSelection.series_id === selection.series_id
+  if (!sameCurrent || !sameSelection)
+    selectedBound.value = null
+  if (!sameSelection) store.selectBoundedReviewSeries(selection)
   boundDialog.value = true
+  void store.loadBoundedReviewDetail()
 }
 function selectFeature(feature: string): void {
   selectedFeature.value = feature
@@ -3111,7 +3404,7 @@ function currentBoundValue(feature: string, side: 'lower' | 'upper'): string {
   return boundValue(feature, side)
 }
 function featureViolationCount(feature: string): number {
-  return timelineEvents.value.filter((event) => event.features.includes(feature)).length
+  return store.boundedReviewFeatureEventCounts[feature] ?? 0
 }
 function goToTraining(): void {
   tab.value = 'training'
@@ -3139,7 +3432,7 @@ function baselineDetail(baseline: Record<string, unknown>): string {
 }
 function openNoBounds(module: string): void {
   tab.value = 'bounds'
-  boundModule.value = module
+  boundModule.value = toBoundModule(module)
   activeStates.value = new Set(['NoBounds'])
 }
 async function startTraining(): Promise<void> {
@@ -3447,7 +3740,9 @@ async function applyCorrection(): Promise<void> {
     $q.notify({ type: 'positive', message: 'Correction applied and audited.' })
     // Only close the drawer if it still shows the row that was just corrected.
     if (currentPreviewKey() === key) boundDialog.value = false
-    await store.filterBounds(currentBoundParams())
+    await store.refreshBoundedReview()
+    if (store.boundedReviewMode === 'groups' && store.boundedReviewChildGroup)
+      await store.loadBoundedReviewChild(store.boundedReviewChildGroup, store.boundedReviewChildOffset)
   } catch (error: unknown) {
     const message =
       typeof error === 'object' && error !== null && 'message' in error

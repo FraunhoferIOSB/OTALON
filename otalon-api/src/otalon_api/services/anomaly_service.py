@@ -132,6 +132,27 @@ class AnomalyService:
             limit=limit,
             offset=offset,
         )
+        rows = self._serialize_group_rows(rows)
+
+        return {
+            "data": rows,
+            "row_count": total_count,
+            "parameters": {"module": module, "limit": limit, "offset": offset},
+        }
+
+    def _serialize_group_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Apply the shared alarm-group wire serialization to repository rows.
+
+        Normalizes timestamps, stringifies IDs, expands wildcard series IDs
+        and resolves index-parallel protocols. Used by both the list and the
+        exact-ID read so their projections cannot diverge.
+
+        Args:
+            rows: Raw group rows from the repository.
+
+        Returns:
+            The same list with serialized values.
+        """
         rows = _normalize_timestamps_in_rows(rows)
         rows = _stringify_ids(rows)
         for row in rows:
@@ -148,12 +169,28 @@ class AnomalyService:
                 hash_ids = [str(s) for s in series_ids if str(s).isdigit()]
                 resolved = dict(zip(hash_ids, self._proto_resolver.resolve_many(hash_ids)))
                 row["protocols"] = [resolved.get(str(series_id)) for series_id in series_ids]
+        return rows
 
-        return {
-            "data": rows,
-            "row_count": total_count,
-            "parameters": {"module": module, "limit": limit, "offset": offset},
-        }
+    @run_in_thread
+    def get_anomaly_group_by_id(self, group_id: str) -> dict[str, Any]:
+        """Read one alarm group by exact ID with list-identical serialization.
+
+        Single parameterized bounded read; no list, count, or mutation.
+
+        Args:
+            group_id: Exact alarm group ID.
+
+        Returns:
+            The serialized group row.
+
+        Raises:
+            ValueError: If no group has this ID.
+        """
+        logger.debug("get_anomaly_group_by_id group_id={}", group_id)
+        row = self._repo.get_anomaly_group_by_id(group_id)
+        if row is None:
+            raise ValueError(f"Alarm group not found: {group_id}")
+        return self._serialize_group_rows([dict(row)])[0]
 
     @run_in_thread
     def get_anomaly_intervals(

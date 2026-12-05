@@ -14,7 +14,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { h, type Component } from 'vue'
+import { h, reactive, type Component } from 'vue'
 
 import { friendlyModuleLabel, friendlyReadinessLabel, type BoundReviewItem } from '~/stores/detectionStore'
 
@@ -101,10 +101,154 @@ const okRow: BoundReviewItem = {
   ok: true,
 }
 
+// Producer-shaped compact/detail/events projections of the legacy literal rows above. They are declared
+// after BOTH source rows (noBoundsRow/okRow) so no projection reads a `const` in its temporal dead zone.
+// Producer contract (operations.py): a NoBounds series has violation_count == nobounds_count (the same
+// events, counted once) and has_bounds == false; detail.current_bounds is a nested record; events are
+// delivered newest-first and are NOT fetched for an exact zero-event detail (E1 leaves events === null).
+const violationCompact = {
+  module: 'conn' as const,
+  series_id: violationRow.series_id,
+  series_display: null,
+  state: 'BoundViolation' as const,
+  has_bounds: true,
+  violation_count: 1,
+  nobounds_count: 0,
+  latest_event_ts: violationRow.latest_event_ts!,
+  latest_event_type: 'BoundViolation',
+  affected_features: ['min_interarrival_time'],
+  last_trained_at: null,
+  ok: false,
+}
+const noBoundsCompact = {
+  module: 'proto_traffic' as const,
+  series_id: noBoundsRow.series_id,
+  series_display: noBoundsRow.series_display!,
+  state: 'NoBounds' as const,
+  has_bounds: false,
+  violation_count: 2,
+  nobounds_count: 2,
+  latest_event_ts: noBoundsRow.latest_event_ts!,
+  latest_event_type: 'NoBounds',
+  affected_features: [],
+  last_trained_at: null,
+  ok: false,
+}
+const okCompact = {
+  module: 'conn' as const,
+  series_id: okRow.series_id,
+  series_display: null,
+  state: 'OK' as const,
+  has_bounds: true,
+  violation_count: 0,
+  nobounds_count: 0,
+  latest_event_ts: null,
+  latest_event_type: null,
+  affected_features: [],
+  last_trained_at: null,
+  ok: true,
+}
+const secondViolationCompact = {
+  ...violationCompact,
+  series_id: 'series-violation-2',
+  affected_features: ['packet_rate'],
+}
+const noEventNoBoundsCompact = {
+  ...noBoundsCompact,
+  series_id: 'series-nobounds-no-event',
+  violation_count: 0,
+  nobounds_count: 0,
+  latest_event_ts: null,
+  latest_event_type: null,
+}
+
+const violationDetail = {
+  item: violationCompact,
+  available_features: ['min_interarrival_time'],
+  current_bounds: { lower_bounds: { min_interarrival_time: 0.8 }, upper_bounds: { min_interarrival_time: 2.4 } },
+  feature_event_counts: { min_interarrival_time: 731, packet_count: 731 },
+}
+const noBoundsDetail = {
+  item: noBoundsCompact,
+  available_features: noBoundsRow.available_features!,
+  current_bounds: { lower_bounds: {}, upper_bounds: {} },
+  feature_event_counts: { proto_total_packets: 0 },
+}
+const okDetail = {
+  item: okCompact,
+  available_features: ['packet_count'],
+  current_bounds: { lower_bounds: { packet_count: 1 }, upper_bounds: { packet_count: 9 } },
+  feature_event_counts: {},
+}
+const secondViolationDetail = {
+  item: secondViolationCompact,
+  available_features: ['packet_rate'],
+  current_bounds: { lower_bounds: { packet_rate: 1 }, upper_bounds: { packet_rate: 5 } },
+  feature_event_counts: { packet_rate: 1 },
+}
+const noEventNoBoundsDetail = {
+  item: noEventNoBoundsCompact,
+  available_features: ['proto_total_packets'],
+  current_bounds: { lower_bounds: {}, upper_bounds: {} },
+  feature_event_counts: { proto_total_packets: 0 },
+}
+const violationEvents = {
+  items: [{ event_id: 'synthetic-event', ts: violationRow.latest_event_ts!, type: 'BoundViolation' as const, features: ['min_interarrival_time'] }],
+  total: 731,
+  limit: 100,
+  offset: 0,
+  has_more: true,
+  module: 'conn' as const,
+  series_id: violationRow.series_id,
+}
+// Two NoBounds events (Events 2, not 4), newest first exactly as the producer delivers them.
+const noBoundsEvents = {
+  items: [
+    { event_id: 'synthetic-nobounds-event-2', ts: '2026-07-20T18:00:00+00:00', type: 'NoBounds' as const, features: [] },
+    { event_id: 'synthetic-nobounds-event-1', ts: '2026-07-20T17:00:00+00:00', type: 'NoBounds' as const, features: [] },
+  ],
+  total: 2,
+  limit: 100,
+  offset: 0,
+  has_more: false,
+  module: 'proto_traffic' as const,
+  series_id: noBoundsRow.series_id,
+}
+const secondViolationEvents = {
+  items: [{ event_id: 'synthetic-event-2', ts: violationRow.latest_event_ts!, type: 'BoundViolation' as const, features: ['packet_rate'] }],
+  total: 1,
+  limit: 100,
+  offset: 0,
+  has_more: false,
+  module: 'conn' as const,
+  series_id: secondViolationCompact.series_id,
+}
+
+// Exact per-selection detail/events, keyed by the JSON tuple so a different module with the same series_id
+// can never alias another row. `events: null` mirrors accepted E1: an exact zero-event detail loads no events.
+type StubDetail =
+  | typeof violationDetail
+  | typeof noBoundsDetail
+  | typeof okDetail
+  | typeof secondViolationDetail
+  | typeof noEventNoBoundsDetail
+type StubEvents = typeof violationEvents | typeof noBoundsEvents | typeof secondViolationEvents
+const detailFixtures = new Map<string, { detail: StubDetail; events: StubEvents | null }>([
+  [JSON.stringify([violationCompact.module, violationCompact.series_id]), { detail: violationDetail, events: violationEvents }],
+  [JSON.stringify([secondViolationCompact.module, secondViolationCompact.series_id]), { detail: secondViolationDetail, events: secondViolationEvents }],
+  [JSON.stringify([noBoundsCompact.module, noBoundsCompact.series_id]), { detail: noBoundsDetail, events: noBoundsEvents }],
+  [JSON.stringify([noEventNoBoundsCompact.module, noEventNoBoundsCompact.series_id]), { detail: noEventNoBoundsDetail, events: null }],
+  [JSON.stringify([okCompact.module, okCompact.series_id]), { detail: okDetail, events: null }],
+])
+
 function makeStoreStub() {
+  const compactRows = [noBoundsCompact, violationCompact, okCompact]
+  const page = { items: [noBoundsCompact, violationCompact], total: 731, limit: 50, offset: 0, has_more: true }
+  const summary = { total: 731, state_counts: { NoBounds: 100, BoundViolation: 500, OK: 131 }, event_count: 900, nobounds_count: 100 }
+  const group = { module: 'conn' as const, state: 'BoundViolation' as const, series_count: 500, event_count: 731, nobounds_count: 0, latest_event_ts: violationRow.latest_event_ts }
   return {
     modules: [],
-    bounds: [violationRow, noBoundsRow, okRow] as BoundReviewItem[],
+    bounds: [] as BoundReviewItem[],
     artifacts: [],
     baselines: [],
     loading: false,
@@ -117,6 +261,86 @@ function makeStoreStub() {
     retrainCooldownTick: 0,
     trainingBusy: false,
     totalNoBounds: 0,
+    boundedReviewMode: 'flat',
+    boundedReviewQuery: { states: ['NoBounds', 'BoundViolation'], sort: 'state', direction: 'asc', limit: 50, offset: 0 },
+    boundedReviewPage: page,
+    get boundedReviewVisibleRows() {
+      const states = (storeStub.boundedReviewQuery.states ?? []).map((state) => state === 'BoundViolation' ? 'Violation' : state)
+      return compactRows.filter((row) => states.includes(row.state === 'BoundViolation' ? 'Violation' : row.state))
+    },
+    boundedReviewPageLoading: false,
+    boundedReviewPageError: null,
+    boundedReviewSummary: summary,
+    get boundedReviewFeatureEventCounts() {
+      return storeStub.boundedReviewDetail?.feature_event_counts ?? {}
+    },
+    boundedReviewSummaryLoading: false,
+    boundedReviewSummaryError: null,
+    boundedReviewSummarySeq: 0,
+    boundedReviewSummaryRevision: 0,
+    boundedReviewQueryRevision: 0,
+    boundedReviewModeRevision: 0,
+    boundedReviewWindowRevision: 0,
+    boundedReviewPageSeq: 0,
+    boundedReviewGroupsSeq: 0,
+    boundedReviewDetailSeq: 0,
+    boundedReviewEventsSeq: 0,
+    boundedReviewGroups: { items: [group], total: 1, limit: 9, offset: 0, has_more: false },
+    boundedReviewVisibleGroups: [group],
+    boundedReviewGroupsLoading: false,
+    boundedReviewGroupsError: null,
+    boundedReviewChildGroup: null,
+    boundedReviewChildPage: null,
+    boundedReviewChildOffset: 0,
+    boundedReviewChildLoading: false,
+    boundedReviewChildError: null,
+    boundedReviewChildSeq: 0,
+    boundedReviewSelection: null as { module: string; series_id: string } | null,
+    boundedReviewDetail: null as StubDetail | null,
+    boundedReviewDetailLoading: false,
+    boundedReviewDetailError: null as string | null,
+    boundedReviewEvents: null as StubEvents | null,
+    boundedReviewEventsLoading: false,
+    boundedReviewEventsError: null,
+    loadMetadata: vi.fn().mockResolvedValue(undefined),
+    setBoundedReviewQuery: vi.fn().mockImplementation(async (patch) => {
+      Object.assign(storeStub.boundedReviewQuery, patch)
+      if ('states' in patch) storeStub.boundedReviewQuery.states = [...patch.states]
+      storeStub.boundedReviewQuery.offset = patch.offset ?? 0
+      const selectedStates = (patch.states ?? storeStub.boundedReviewQuery.states).map((state) => state === 'BoundViolation' ? 'Violation' : state)
+      storeStub.boundedReviewPage.items = compactRows
+        .filter((row) => selectedStates.includes(row.state === 'BoundViolation' ? 'Violation' : row.state))
+        .slice(storeStub.boundedReviewQuery.offset, storeStub.boundedReviewQuery.offset + storeStub.boundedReviewQuery.limit)
+      storeStub.boundedReviewPage.offset = storeStub.boundedReviewQuery.offset
+      storeStub.boundedReviewPage.limit = storeStub.boundedReviewQuery.limit
+    }),
+    setBoundedReviewMode: vi.fn().mockImplementation(async (mode) => { storeStub.boundedReviewMode = mode }),
+    refreshBoundedReview: vi.fn().mockResolvedValue(undefined),
+    loadBoundedReviewChild: vi.fn().mockImplementation(async (g) => {
+      storeStub.boundedReviewChildGroup = g
+      storeStub.boundedReviewChildPage = { items: [violationCompact], total: 500, limit: 50, offset: 0, has_more: true }
+    }),
+    selectBoundedReviewSeries: vi.fn().mockImplementation((selection) => {
+      storeStub.boundedReviewSelection = selection
+      storeStub.boundedReviewDetail = null
+      storeStub.boundedReviewEvents = null
+    }),
+    // Mirrors accepted E1: exact (module, series_id) detail, then events only for a non-zero detail.
+    loadBoundedReviewDetail: vi.fn().mockImplementation(async () => {
+      const selection = storeStub.boundedReviewSelection
+      if (!selection) return
+      const fixture = detailFixtures.get(JSON.stringify([selection.module, selection.series_id]))
+      if (!fixture) {
+        storeStub.boundedReviewDetailError = 'Bound Review detail could not be loaded'
+        return
+      }
+      storeStub.boundedReviewDetailError = null
+      storeStub.boundedReviewDetail = fixture.detail
+      storeStub.boundedReviewEvents = fixture.events
+    }),
+    loadBoundedReviewEvents: vi.fn().mockResolvedValue(undefined),
+    loadBoundedReviewPage: vi.fn().mockResolvedValue(undefined),
+    loadBoundedReviewGroups: vi.fn().mockResolvedValue(undefined),
     load: vi.fn().mockResolvedValue(undefined),
     filterBounds: vi.fn().mockResolvedValue(undefined),
     reconcileTrainingStatus: vi.fn().mockResolvedValue(undefined),
@@ -152,7 +376,9 @@ function makeStoreStub() {
   }
 }
 
-let storeStub = makeStoreStub()
+// Reactive, like the real Pinia store: the page's watchers on `store.boundedReviewDetail` and its computed
+// state must observe the stub's detail/events/page mutations exactly as they observe the real store.
+let storeStub = reactive(makeStoreStub())
 
 vi.mock('~/stores/detectionStore', async (importOriginal) => {
   const actual = await importOriginal<typeof import('~/stores/detectionStore')>()
@@ -168,6 +394,10 @@ const passthrough = (tag: string): Component => ({
     () =>
       h(tag, attrs, slots.default?.() ?? []),
 })
+const contextHelpStub = {
+  props: ['label', 'text', 'size'],
+  template: '<button type="button" role="button" tabindex="0" :aria-label="label" :data-test="$attrs[\'data-test\']"><slot /></button>',
+}
 
 const extraStubs = {
   'q-drawer': passthrough('aside'),
@@ -175,6 +405,7 @@ const extraStubs = {
   'q-toggle': passthrough('label'),
   'q-dialog': passthrough('div'),
   'q-card-actions': passthrough('div'),
+  ContextHelp: contextHelpStub,
   CdStateBadge: { props: ['label', 'kind'], template: '<span class="state-badge">{{ label }}</span>' },
   StateBadge: { props: ['label', 'kind'], template: '<span class="state-badge">{{ label }}</span>' },
   TimeseriesChart: {
@@ -193,15 +424,17 @@ async function mountPage() {
 }
 
 beforeEach(() => {
-  storeStub = makeStoreStub()
+  storeStub = reactive(makeStoreStub())
   notify.mockReset()
   operationsRefresh.register.mockReset()
   operationsRefresh.unregister.mockReset()
   operationsRefresh.refresh.mockReset().mockResolvedValue(undefined)
   localStorage.clear()
+  vi.useFakeTimers()
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.clearAllMocks()
 })
 
@@ -217,7 +450,7 @@ describe('Bound Review table filtering and presentation', () => {
   it('marks all header columns sortable and orders NoBounds before Violation before OK', async () => {
     const mod = await import('~/pages/operations/detection.vue')
     // The exported column set is asserted indirectly through the rendered rows;
-    // priority is validated by the store row order plus the state sort function.
+    // Producer ordering is already represented in the page; the consumer does not locally reorder it.
     expect(mod).toBeTruthy()
     const wrapper = await mountPage()
     const rowsText = wrapper.findAll('tbody tr').map((r) => r.text())
@@ -309,6 +542,20 @@ describe('Bound Review table filtering and presentation', () => {
     expect(operationsRefresh.unregister).toHaveBeenCalledOnce()
   })
 
+  it('keeps search server-side until its 250ms debounce expires', async () => {
+    const wrapper = await mountPage()
+    const vm = wrapper.vm as unknown as { search: string }
+    vm.search = 'source'
+    await flushPromises()
+    expect(storeStub.setBoundedReviewQuery).not.toHaveBeenCalledWith(expect.objectContaining({ q: 'source' }))
+    await vi.advanceTimersByTimeAsync(249)
+    expect(storeStub.setBoundedReviewQuery).not.toHaveBeenCalledWith(expect.objectContaining({ q: 'source' }))
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(storeStub.setBoundedReviewQuery).toHaveBeenCalledWith(expect.objectContaining({ q: 'source' }))
+    wrapper.unmount()
+  })
+
   it('renders compact summary as a strip and hidden summary without cards', async () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as { cardMode: string }
@@ -350,6 +597,7 @@ describe('Bound Review table filtering and presentation', () => {
     expect(html).not.toContain('series-ok')
     expect(html).toContain('No states selected. Select a State to show matching series.')
     expect(html).not.toContain('Enable OK or widen interval')
+    expect(storeStub.setBoundedReviewQuery).toHaveBeenCalledWith(expect.objectContaining({ states: [] }))
   })
 
   it('keeps normal no-match guidance when at least one State is selected', async () => {
@@ -370,13 +618,14 @@ describe('Bound Review table filtering and presentation', () => {
 
   it('renders returned OK rows when the State combobox selects OK (B-F1)', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { boundStateSelection: string[]; apiBoundState: string | null }
+    const vm = wrapper.vm as unknown as { boundStateSelection: string[] }
     // Default hides OK.
     expect(wrapper.html()).not.toContain('series-ok')
     vm.boundStateSelection = ['OK']
     await flushPromises()
-    // One selected state drives both the API query and visible rows.
-    expect(vm.apiBoundState).toBe('OK')
+    // One selected state drives both the API query (repeated-state transport) and visible rows.
+    expect(storeStub.setBoundedReviewQuery).toHaveBeenLastCalledWith(expect.objectContaining({ states: ['OK'] }))
+    expect(storeStub.boundedReviewQuery.states).toEqual(['OK'])
     const html = wrapper.html()
     expect(html).toContain('series-ok')
     expect(html).not.toContain('series-violation')
@@ -385,18 +634,18 @@ describe('Bound Review table filtering and presentation', () => {
 
   it('derives the API query from a single selected State (B-F1)', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { boundStateSelection: string[]; apiBoundState: string | null }
+    const vm = wrapper.vm as unknown as { boundStateSelection: string[] }
     vm.boundStateSelection = ['Violation']
     await flushPromises()
-    // UI label Violation maps to the canonical BoundViolation server state.
-    expect(vm.apiBoundState).toBe('BoundViolation')
+    // UI label Violation maps to the canonical BoundViolation server state in the repeated `states` transport.
+    expect(storeStub.setBoundedReviewQuery).toHaveBeenLastCalledWith(expect.objectContaining({ states: ['BoundViolation'] }))
+    expect(storeStub.boundedReviewQuery.states).toEqual(['BoundViolation'])
   })
 
   it('clearing the State combobox yields an empty selection, not a default restore (B-F1)', async () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       boundStateSelection: string[] | null
-      apiBoundState: string | null
       activeStates: Set<string>
     }
     vm.boundStateSelection = ['OK']
@@ -405,7 +654,8 @@ describe('Bound Review table filtering and presentation', () => {
     await flushPromises()
     // Empty is valid and truthful; no NoBounds+Violation is silently restored.
     expect([...vm.activeStates]).toEqual([])
-    expect(vm.apiBoundState).toBeNull()
+    expect(storeStub.boundedReviewQuery.states).toEqual([])
+    expect(storeStub.setBoundedReviewQuery).toHaveBeenCalledWith(expect.objectContaining({ states: [] }))
     const html = wrapper.html()
     expect(html).not.toContain('series-violation')
     expect(html).not.toContain('series-nobounds')
@@ -462,7 +712,7 @@ describe('selection-scoped async races (B-F3)', () => {
     const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; plotData: unknown[] }
 
     // Select row A → its chart request is now in flight (unresolved).
-    vm.selectedBound = violationRow
+    vm.selectedBound = { ...violationRow }
     await flushPromises()
     expect(deferredByFeature.has('min_interarrival_time')).toBe(true)
 
@@ -493,7 +743,7 @@ describe('selection-scoped async races (B-F3)', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; plotData: unknown[] }
 
-    vm.selectedBound = violationRow
+    vm.selectedBound = { ...violationRow }
     await flushPromises()
     vm.selectedBound = secondBoundedRow
     await flushPromises()
@@ -524,7 +774,7 @@ describe('selection-scoped async races (B-F3)', () => {
     }
 
     // Select NoBounds row A and request a suggestion for it.
-    vm.selectedBound = noBoundsRow
+    vm.selectedBound = { ...noBoundsRow }
     await flushPromises()
     void vm.suggestBounds()
     await flushPromises()
@@ -814,7 +1064,7 @@ describe('Guided drawer contract', () => {
   it('exposes exactly the Overview / Features & Chart / Correct tabs', async () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as { selectedBound: unknown }
-    vm.selectedBound = violationRow
+    vm.selectedBound = { ...violationRow }
     await flushPromises()
     const text = wrapper.text()
     expect(text).toContain('Overview')
@@ -824,8 +1074,8 @@ describe('Guided drawer contract', () => {
 
   it('maps the truthful structured timeline (real feature, no index guess)', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: unknown; drawerTab: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { selectedBound: unknown; openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(violationCompact)
     vm.drawerTab = 'overview'
     await flushPromises()
     expect(wrapper.text()).toContain('min_interarrival_time')
@@ -833,8 +1083,8 @@ describe('Guided drawer contract', () => {
 
   it('enables violation markers on the feature chart', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: unknown; drawerTab: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { selectedBound: unknown; openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'features'
     await flushPromises()
@@ -847,11 +1097,12 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       correctionAction: string
       proposed: Record<string, { lower: number | null; upper: number | null }>
     }
-    vm.selectedBound = noBoundsRow
+    vm.openBound(noBoundsCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     await flushPromises()
@@ -879,8 +1130,8 @@ describe('Correction gating', () => {
 
   it('offers Expand/Replace tiles for a bounded Violation series', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: unknown; drawerTab: string; correctionMode: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { selectedBound: unknown; openBound: (row: unknown) => void; drawerTab: string; correctionMode: string }
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     await flushPromises()
@@ -891,8 +1142,8 @@ describe('Correction gating', () => {
 
   it('places Suggest and Apply above the dense feature grid', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: unknown; drawerTab: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { selectedBound: unknown; openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     await flushPromises()
@@ -906,8 +1157,8 @@ describe('Correction gating', () => {
 
   it('exposes a keyboard-focusable safety help control (not a bare title span)', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: unknown; drawerTab: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { selectedBound: unknown; openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     await flushPromises()
@@ -922,12 +1173,13 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       canPreview: boolean
       reason: string
       proposed: Record<string, { lower: number | null; upper: number | null }>
     }
-    vm.selectedBound = violationRow
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     await flushPromises()
@@ -943,13 +1195,14 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       correctionMode: string
       proposed: Record<string, { lower: number | null; upper: number | null }>
       proposedValidationError: string | null
       canPreview: boolean
     }
-    vm.selectedBound = violationRow
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     vm.correctionMode = 'expand'
@@ -964,12 +1217,13 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       reason: string
       applyCorrection: () => Promise<void>
     }
     // No confirmation input exists in the workflow.
-    vm.selectedBound = violationRow
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'correct'
     await flushPromises()
@@ -991,12 +1245,13 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       correctionMode: 'expand' | 'replace'
       preview: unknown
       suggestionMessage: string
     }
-    vm.selectedBound = violationRow
+    vm.openBound(violationCompact)
     vm.drawerTab = 'correct'
     await flushPromises()
     vm.preview = { stale: true }
@@ -1011,11 +1266,12 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       suggestBounds: () => Promise<void>
       proposed: Record<string, { lower: number | null; upper: number | null }>
     }
-    vm.selectedBound = violationRow
+    vm.openBound(violationCompact)
     vm.drawerTab = 'correct'
     await flushPromises()
     await vm.suggestBounds()
@@ -1033,12 +1289,15 @@ describe('Correction gating', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: unknown
+      openBound: (row: unknown) => void
       drawerTab: string
       proposed: Record<string, { lower: number | null; upper: number | null }>
       reason: string
       applyCorrection: () => Promise<void>
     }
-    vm.selectedBound = noBoundsRow
+    // The oracle below asserts the canonical `series-nobounds` identity reaches the audited apply, so the
+    // exact NoBounds row (not the separate zero-event fixture) is opened.
+    vm.openBound(noBoundsCompact)
     vm.drawerTab = 'correct'
     await flushPromises()
     vm.proposed.packet_count = { lower: 1, upper: 9 }
@@ -1061,11 +1320,12 @@ describe('NoBounds feature charts (CAPTURE 36 / finding 1)', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: BoundReviewItem | null
+      openBound: (row: unknown) => void
       drawerTab: string
       detailFeatures: string[]
       selectedFeature: string | null
     }
-    vm.selectedBound = noBoundsRow
+    vm.openBound(noBoundsCompact)
     await flushPromises()
     vm.drawerTab = 'features'
     await flushPromises()
@@ -1105,8 +1365,8 @@ describe('NoBounds feature charts (CAPTURE 36 / finding 1)', () => {
     ]) as unknown as typeof storeStub.fetchSeriesTimeseries
 
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; drawerTab: string }
-    vm.selectedBound = noBoundsRow
+    const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(noBoundsCompact)
     await flushPromises()
     vm.drawerTab = 'features'
     await flushPromises()
@@ -1128,10 +1388,11 @@ describe('NoBounds feature charts (CAPTURE 36 / finding 1)', () => {
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
       selectedBound: BoundReviewItem | null
+      openBound: (row: unknown) => void
       drawerTab: string
       selectedHasBounds: boolean
     }
-    vm.selectedBound = noBoundsRow
+    vm.openBound(noBoundsCompact)
     await flushPromises()
     vm.drawerTab = 'features'
     await flushPromises()
@@ -1145,10 +1406,65 @@ describe('NoBounds feature charts (CAPTURE 36 / finding 1)', () => {
     expect(featuresText).toContain('No bound violations')
   })
 
+  it('counts a NoBounds series once: 2 producer events are shown as Events 2 (not 4) in order newest-first', async () => {
+    const wrapper = await mountPage()
+    // Producer schema: NoBounds violation_count == nobounds_count == 2 describes the SAME two events.
+    expect(noBoundsCompact.violation_count).toBe(noBoundsCompact.nobounds_count)
+    const row = wrapper.findAll('tbody tr').find((candidate) => candidate.text().includes('series-nobounds'))
+    expect(row).toBeDefined()
+    expect(row!.text()).toContain('2 event(s) in interval')
+    expect(row!.text()).not.toContain('4 event(s)')
+
+    const vm = wrapper.vm as unknown as { openBound: (row: unknown) => void; drawerTab: string; selectedBound: { event_count?: number } | null }
+    vm.openBound(noBoundsCompact)
+    await flushPromises()
+    vm.drawerTab = 'overview'
+    await flushPromises()
+    const eventsTile = wrapper.findAll('.drawer-kpi-tile').find((tile) => tile.text().includes('Events in interval'))
+    expect(eventsTile!.find('b').text()).toBe('2')
+    expect(vm.selectedBound?.event_count).toBe(2)
+    // Full-window detail counts stay separate from the (history) event page: the timeline is the delivered page.
+    expect(storeStub.boundedReviewDetail?.feature_event_counts).toEqual({ proto_total_packets: 0 })
+    const rows = wrapper.findAll('[data-test="timeline-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.text()).toContain('20:00:00')
+    expect(rows[1]!.text()).toContain('19:00:00')
+  })
+
+  it('shows the known no-event state for a trained-OK or NoBounds series with zero events, and never while pending or failed', async () => {
+    const wrapper = await mountPage()
+    const vm = wrapper.vm as unknown as { openBound: (row: unknown) => void }
+    // Pending: selection exists but exact detail has not resolved.
+    storeStub.boundedReviewSelection = { module: okCompact.module, series_id: okCompact.series_id }
+    storeStub.boundedReviewDetailLoading = true
+    await flushPromises()
+    expect(wrapper.find('[data-test="bound-no-events"]').exists()).toBe(false)
+    // Failed.
+    storeStub.boundedReviewDetailLoading = false
+    storeStub.boundedReviewDetailError = 'Bound Review detail could not be loaded'
+    await flushPromises()
+    expect(wrapper.find('[data-test="bound-no-events"]').exists()).toBe(false)
+    storeStub.boundedReviewDetailError = null
+    // Known successful zero: trained OK (events === null, as accepted E1 loads none).
+    vm.openBound(okCompact)
+    await flushPromises()
+    expect(storeStub.boundedReviewEvents).toBeNull()
+    expect(wrapper.find('[data-test="bound-no-events"]').exists()).toBe(true)
+    // Known successful zero: NoBounds with zero events.
+    vm.openBound(noEventNoBoundsCompact)
+    await flushPromises()
+    expect(storeStub.boundedReviewEvents).toBeNull()
+    expect(wrapper.find('[data-test="bound-no-events"]').exists()).toBe(true)
+    // A series that has events must not show the empty state.
+    vm.openBound(noBoundsCompact)
+    await flushPromises()
+    expect(wrapper.find('[data-test="bound-no-events"]').exists()).toBe(false)
+  })
+
   it('still charts a bounded row with bounds and violations enabled (contrast)', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; drawerTab: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(violationCompact)
     await flushPromises()
     vm.drawerTab = 'features'
     await flushPromises()
@@ -1165,12 +1481,11 @@ describe('friendly Module column (CAPTURE 32 / finding 2)', () => {
     const cells = wrapper.findAll('[data-test="bound-module-cell"]')
     expect(cells.length).toBeGreaterThan(0)
     const cellText = cells.map((c) => c.text()).join(' ')
-    // Both visible rows: conn → Connections, proto_traffic → Protocols.
+    // This full-fixture oracle retains label behavior across the module examples.
     expect(cellText).toContain('Connections')
     expect(cellText).toContain('Protocols')
-    // Row identity and store rows keep the raw module value.
-    expect(storeStub.bounds.map((r) => r.module)).toContain('conn')
-    expect(storeStub.bounds.map((r) => r.module)).toContain('proto_traffic')
+    expect([violationCompact.module, noBoundsCompact.module]).toContain('conn')
+    expect([violationCompact.module, noBoundsCompact.module]).toContain('proto_traffic')
   })
 
   it('sorts the Module column by the friendly label, not the raw value', async () => {
@@ -1178,12 +1493,13 @@ describe('friendly Module column (CAPTURE 32 / finding 2)', () => {
     void mod
     const wrapper = await mountPage()
     const vm = wrapper.vm as unknown as {
-      boundColumns: Array<{ name: string; field: (row: BoundReviewItem) => unknown }>
+      boundColumns: Array<{ name: string; field: string | ((row: BoundReviewItem) => unknown) }>
     }
     const moduleCol = vm.boundColumns.find((c) => c.name === 'module')!
-    // The sortable field resolves to the friendly label.
-    expect(moduleCol.field(noBoundsRow)).toBe('Protocols')
-    expect(moduleCol.field(violationRow)).toBe('Connections')
+    // Sort is producer-defined on raw module values, independently of labels.
+    expect(moduleCol.field).toBe('module')
+    expect(friendlyModuleLabel(noBoundsCompact.module)).toBe('Protocols')
+    expect(friendlyModuleLabel(violationCompact.module)).toBe('Connections')
   })
 })
 
@@ -1217,21 +1533,22 @@ describe('Module filter options (CAPTURE 32 / finding 3)', () => {
     vm.boundModule = 'proto_traffic'
     await flushPromises()
     // The store filter receives the raw module value, never the friendly label.
-    const call = storeStub.filterBounds.mock.calls.at(-1)?.[0] as { module: string | null }
+    const call = storeStub.setBoundedReviewQuery.mock.calls.at(-1)?.[0] as { module?: string; states?: string[] }
     expect(call.module).toBe('proto_traffic')
+    expect(call.states).toEqual(['NoBounds', 'BoundViolation'])
     // Returning to All stores null.
     vm.boundModule = null
     await flushPromises()
-    const allCall = storeStub.filterBounds.mock.calls.at(-1)?.[0] as { module: string | null }
-    expect(allCall.module).toBeNull()
+    const allCall = storeStub.setBoundedReviewQuery.mock.calls.at(-1)?.[0] as { module?: string }
+    expect(allCall.module).toBeUndefined()
   })
 })
 
 describe('compact drawer header and help (CAPTURE 34/35/37)', () => {
   it('shows the resolved protocol display in the drawer header with canonical id in the title', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null }
-    vm.selectedBound = noBoundsRow
+    const vm = wrapper.vm as unknown as { openBound: (row: unknown) => void }
+    vm.openBound(noBoundsCompact)
     await flushPromises()
     const header = wrapper.find('.drawer-series')
     expect(header.text()).toBe('Ethernet:IPv4:UDP:DNS')
@@ -1250,8 +1567,8 @@ describe('compact drawer header and help (CAPTURE 34/35/37)', () => {
 
   it('moves Overview state prose into a keyboard-focusable help control (not a banner row)', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; drawerTab: string }
-    vm.selectedBound = noBoundsRow
+    const vm = wrapper.vm as unknown as { openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(noBoundsCompact)
     await flushPromises()
     vm.drawerTab = 'overview'
     await flushPromises()
@@ -1264,8 +1581,8 @@ describe('compact drawer header and help (CAPTURE 34/35/37)', () => {
 
   it('moves the Features & Chart explanatory sentence into a keyboard-focusable help control', async () => {
     const wrapper = await mountPage()
-    const vm = wrapper.vm as unknown as { selectedBound: BoundReviewItem | null; drawerTab: string }
-    vm.selectedBound = violationRow
+    const vm = wrapper.vm as unknown as { openBound: (row: unknown) => void; drawerTab: string }
+    vm.openBound(violationCompact)
     // The selection watcher resets drawerTab to 'overview'; switch to features
     // only after it settles.
     await flushPromises()

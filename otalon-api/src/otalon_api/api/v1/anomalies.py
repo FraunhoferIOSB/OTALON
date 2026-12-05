@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from otalon_api.api.schemas.anomalies import (
     AlarmIntervalsResponse,
+    AnomalyGroupItem,
     AnomalyGroupsResponse,
     BoundsResponse,
     GroupEntitiesResponse,
@@ -196,6 +197,38 @@ async def get_anomaly_groups(
         raise HTTPException(status_code=500, detail="Failed to query anomaly groups") from exc
 
     return AnomalyGroupsResponse(**result)
+
+
+@router.get("/groups/{group_id}", response_model=AnomalyGroupItem)
+async def get_anomaly_group(
+    group_id: str,
+    service: AnomalyService = Depends(get_anomaly_service),
+) -> AnomalyGroupItem:
+    """Read one alarm group by exact ID.
+
+    Additive bounded read for selected/deep-link groups that are outside the
+    first list page. The projection is identical to one ``/groups`` item.
+
+    Args:
+        group_id: The exact alarm group ID.
+        service: Injected anomaly service.
+
+    Returns:
+        The matching AnomalyGroupItem (not an envelope).
+
+    Raises:
+        HTTPException: 404 when absent, 500 on unexpected failures.
+    """
+    try:
+        result = await service.get_anomaly_group_by_id(group_id)
+    except ValueError as exc:
+        logger.warning("get_anomaly_group not found: {}", exc)
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error("get_anomaly_group failed for group_id={}: {}", group_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to query anomaly group") from exc
+
+    return AnomalyGroupItem(**result)
 
 
 @router.get("/intervals", response_model=AlarmIntervalsResponse)

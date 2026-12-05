@@ -198,8 +198,8 @@ class TestTopologyCaching:
         mock_settings,
     ) -> None:
         """Two ``get_topology`` calls with identical args use the cache."""
-        mock_postgres_repo.query_devices.return_value = []
-        mock_postgres_repo.query_network_interfaces_for_devices.return_value = {}
+        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args: iter(())
+        mock_postgres_repo.iter_topology_inventory_batches.side_effect = lambda: iter(())
         mock_postgres_repo.query_anomaly_groups.return_value = []
         mock_influx_repo.list_ids_between.return_value = []
 
@@ -217,8 +217,10 @@ class TestTopologyCaching:
         await service.get_topology(start=start, stop=stop)
         await service.get_topology(start=start, stop=stop)
 
-        # Underlying device query made only once.
-        assert mock_postgres_repo.query_devices.call_count == 1
+        # Underlying bounded inventory query made only once.
+        assert mock_postgres_repo.iter_topology_inventory_batches.call_count == 1
+        mock_postgres_repo.query_devices.assert_not_called()
+        mock_postgres_repo.query_network_interfaces_for_devices.assert_not_called()
         assert mock_influx_repo.list_ids_between.call_count == 1
         snap = cache_manager.stats_snapshot()["topology"]
         assert snap["hits"] == 1
@@ -232,8 +234,8 @@ class TestTopologyCaching:
         mock_settings,
     ) -> None:
         """Cache key includes ``node_limit`` so different limits miss."""
-        mock_postgres_repo.query_devices.return_value = []
-        mock_postgres_repo.query_network_interfaces_for_devices.return_value = {}
+        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args: iter(())
+        mock_postgres_repo.iter_topology_inventory_batches.side_effect = lambda: iter(())
         mock_postgres_repo.query_anomaly_groups.return_value = []
         mock_influx_repo.list_ids_between.return_value = []
 
@@ -250,7 +252,9 @@ class TestTopologyCaching:
         stop = datetime(2026, 4, 1, 12, 0, 0)
         await service.get_topology(start=start, stop=stop, node_limit=50)
         await service.get_topology(start=start, stop=stop, node_limit=100)
-        assert mock_postgres_repo.query_devices.call_count == 2
+        assert mock_postgres_repo.iter_topology_inventory_batches.call_count == 2
+        mock_postgres_repo.query_devices.assert_not_called()
+        mock_postgres_repo.query_network_interfaces_for_devices.assert_not_called()
 
     @pytest.mark.unit
     async def test_uncached_when_no_cache_manager(
@@ -260,8 +264,8 @@ class TestTopologyCaching:
         mock_settings,
     ) -> None:
         """When no CacheManager is supplied, the topology service stays uncached."""
-        mock_postgres_repo.query_devices.return_value = []
-        mock_postgres_repo.query_network_interfaces_for_devices.return_value = {}
+        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args: iter(())
+        mock_postgres_repo.iter_topology_inventory_batches.side_effect = lambda: iter(())
         mock_postgres_repo.query_anomaly_groups.return_value = []
         mock_influx_repo.list_ids_between.return_value = []
 
@@ -275,7 +279,9 @@ class TestTopologyCaching:
         stop = datetime(2026, 4, 1, 12, 0, 0)
         await service.get_topology(start=start, stop=stop)
         await service.get_topology(start=start, stop=stop)
-        assert mock_postgres_repo.query_devices.call_count == 2
+        assert mock_postgres_repo.iter_topology_inventory_batches.call_count == 2
+        mock_postgres_repo.query_devices.assert_not_called()
+        mock_postgres_repo.query_network_interfaces_for_devices.assert_not_called()
 
 
 class TestHealthEndpointExposesCacheStats:
