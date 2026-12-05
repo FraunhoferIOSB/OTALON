@@ -244,11 +244,14 @@ class SourceSelectorPopulation:
 
     @staticmethod
     def _is_fast_path(request: SelectorPageRequest) -> bool:
+        # A selected MAC group is a SQL predicate (``selected_mac_ids``), so it keeps the
+        # single database page. A selected protocol group still needs resolved labels.
+        selected_ok = request.alarm_group_id is None or request.source == "mac_traffic"
         return (
             request.sort == "identity"
             and request.q is None
             and request.state is None
-            and request.alarm_group_id is None
+            and selected_ok
             and not request.include_silent_profiled
         )
 
@@ -267,6 +270,10 @@ class SourceSelectorPopulation:
         kwargs: dict[str, Any] = {}
         if call.module == "mac_traffic":
             kwargs["exclude_multicast_mac"] = True
+            if call.mac_selected is not None:
+                # Case-insensitive selected-group predicate applied in SQL before count/page.
+                # ``allowed`` (silent-profile probe) stays exact and case-sensitive.
+                kwargs["selected_mac_ids"] = sorted(call.mac_selected)
         return self._influx.query_selector_distinct_page(
             measurement=call.measurement,
             id_tag=call.id_tag,

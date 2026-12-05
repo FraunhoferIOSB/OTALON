@@ -615,9 +615,34 @@ class PostgresRepository:
         )
 
     @staticmethod
-    def _bounded_series_population_ctes() -> str:
-        """Return the shared SQL-first population relation for bounded views."""
-        return """
+    def _bounded_series_search_predicate(series_expr: str, module_expr: str) -> str:
+        """Return the literal-search predicate shared by the view filter and its pushdown.
+
+        Requires the ``query`` and ``protocol_hashes`` parameters, so it is only
+        emitted for the page/summary/groups views.
+        """
+        return (
+            "(%(query)s IS NULL OR lower(" + series_expr + ") LIKE "
+            "('%%' || lower(%(query)s) || '%%') ESCAPE '\\' "
+            "OR (" + module_expr + " = 'proto_traffic' AND " + series_expr + " = ANY(%(protocol_hashes)s::text[])))"
+        )
+
+    @staticmethod
+    def _bounded_series_population_ctes(search: bool = False) -> str:
+        """Return the shared SQL-first population relation for bounded views.
+
+        With ``search=True`` the view's exact query/protocol-hash predicate is
+        applied to the per-series inputs (selected bounds, violation source and
+        no-bounds input) before feature-JSON expansion and count aggregation.
+        The final ``filtered`` relation of each view is unchanged. Detail,
+        events and review callers keep ``search=False`` and need no new params.
+        """
+        if search:
+            selected_search = PostgresRepository._bounded_series_search_predicate("b.series_id", "source.module")
+            event_search = PostgresRepository._bounded_series_search_predicate("a.series_id", "a.module")
+        else:
+            selected_search = event_search = "TRUE"
+        return ("""
             WITH requested_modules AS (
                 SELECT module,
                        CASE WHEN module = 'conn' THEN 'netcap' ELSE NULL END AS alias_module
@@ -642,6 +667,7 @@ class PostgresRepository:
                  FROM source_selection source
                 JOIN bounds b ON b.module = source.source_module
                 WHERE (%(exact_series_id)s::text IS NULL OR b.series_id = %(exact_series_id)s)
+                  AND /*SELECTED_SEARCH*/
             ), violation_source AS (
                 SELECT a.module,
                        a.id AS event_id,
@@ -656,6 +682,7 @@ class PostgresRepository:
                   AND (%(exact_series_id)s::text IS NULL OR a.series_id = %(exact_series_id)s)
                   AND (%(window_from)s::timestamptz IS NULL OR a.start_ts >= %(window_from)s)
                   AND (%(window_to)s::timestamptz IS NULL OR a.start_ts < %(window_to)s)
+                  AND /*EVENT_SEARCH*/
             ), violation_features AS (
                 SELECT source.module,
                        source.event_id,
@@ -737,6 +764,7 @@ class PostgresRepository:
                   AND (%(exact_series_id)s::text IS NULL OR a.series_id = %(exact_series_id)s)
                   AND (%(window_from)s::timestamptz IS NULL OR a.start_ts >= %(window_from)s)
                   AND (%(window_to)s::timestamptz IS NULL OR a.start_ts < %(window_to)s)
+                  AND /*EVENT_SEARCH*/
                   AND NOT EXISTS (
                       SELECT 1 FROM bounds canonical
                       WHERE canonical.module = a.module AND canonical.series_id = a.series_id
@@ -792,7 +820,7 @@ class PostgresRepository:
                        NULL::jsonb AS upper_bounds
                 FROM no_bounds_aggregate unbounded
             )
-        """
+        """).replace("/*SELECTED_SEARCH*/", selected_search).replace("/*EVENT_SEARCH*/", event_search)
 
     @staticmethod
     def _bounded_series_order(sort: str, direction: str) -> str:
@@ -848,7 +876,7 @@ class PostgresRepository:
             "offset": offset,
             "exact_series_id": None,
         }
-        ctes = self._bounded_series_population_ctes()
+        ctes = self._bounded_series_population_ctes(search=True)
         if view == "summary":
             sql = ctes + """
                 , filtered AS (
@@ -2704,65 +2732,72 @@ class PostgresRepository:
     def iter_topology_candidate_devices(
         self, ips: Sequence[str], macs: Sequence[str]
     ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
-        """Stream devices matching endpoint IP/MAC keys, retaining only bounded row batches."""
+        """Stream devices matching endpoint IP/MAC keys, retaining only bounded row batches.
+
+        All keys are applied in ONE statement: a UNION of ``unnest(keys)``
+        joins onto the exact normalized interface expressions selects the
+        scoped device ids, joined once to ``devices`` ordered by id. The rows
+        are read through a unique server-side cursor in batches of 250 inside
+        the repeatable-read read-only snapshot, while interface batches use a
+        separate ordinary cursor (savepoint recovery unchanged).
+        """
+        import uuid
+
         ip_keys = sorted({str(value) for value in ips if str(value)})
         mac_keys = sorted(
             {str(value or "").strip().lower().replace("-", ":") for value in macs if str(value or "").strip()}
         )
-        predicate_keys = [("ip", value) for value in ip_keys] + [("mac", value) for value in mac_keys]
-        if not predicate_keys:
+        if not ip_keys and not mac_keys:
             return
+
+        branches: list[str] = []
+        params: list[Any] = []
+        if ip_keys:
+            branches.append(
+                "SELECT ni.device_id AS device_id "
+                "FROM unnest(%s::text[]) AS ip_keys(ip_key) "
+                "JOIN network_interfaces ni ON "
+                "(CASE WHEN masklen(ni.ipv4_address) = 32 THEN host(ni.ipv4_address) "
+                "ELSE ni.ipv4_address::text END) = ip_keys.ip_key"
+            )
+            params.append(ip_keys)
+        if mac_keys:
+            branches.append(
+                "SELECT ni.device_id AS device_id "
+                "FROM unnest(%s::text[]) AS mac_keys(mac_key) "
+                "JOIN network_interfaces ni ON "
+                "lower(replace(regexp_replace(COALESCE(ni.mac_address, ''), "
+                "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = mac_keys.mac_key"
+            )
+            params.append(mac_keys)
+        candidate_sql = (
+            "WITH candidate_ids AS ("
+            + " UNION ".join(branches)
+            + ") SELECT d.* FROM candidate_ids c JOIN devices d ON d.id = c.device_id ORDER BY d.id ASC"
+        )
 
         batch_size = 250
         with self._topology_connection() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                for offset in range(0, len(predicate_keys), batch_size):
-                    chunk = predicate_keys[offset : offset + batch_size]
-                    chunk_ips = [value for kind, value in chunk if kind == "ip"]
-                    chunk_macs = [value for kind, value in chunk if kind == "mac"]
-                    predicates: list[str] = []
-                    predicate_params: list[Any] = []
-                    if chunk_ips:
-                        predicates.append(
-                            "EXISTS (SELECT 1 FROM network_interfaces ni "
-                            "WHERE ni.device_id = d.id AND "
-                            "(CASE WHEN masklen(ni.ipv4_address) = 32 THEN host(ni.ipv4_address) "
-                            "ELSE ni.ipv4_address::text END) = ANY(%s))"
-                        )
-                        predicate_params.append(chunk_ips)
-                    if chunk_macs:
-                        predicates.append(
-                            "EXISTS (SELECT 1 FROM network_interfaces ni "
-                            "WHERE ni.device_id = d.id AND "
-                            "lower(replace(regexp_replace(COALESCE(ni.mac_address, ''), "
-                            "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = ANY(%s))"
-                        )
-                        predicate_params.append(chunk_macs)
-
-                    last_id: Any = None
+                stream = conn.cursor(
+                    name=f"topology_candidates_{uuid.uuid4().hex}",
+                    cursor_factory=psycopg2.extras.RealDictCursor,
+                )
+                try:
+                    stream.execute(candidate_sql, tuple(params))
                     while True:
-                        cursor_clause = "d.id > %s AND " if last_id is not None else ""
-                        params: list[Any] = []
-                        if last_id is not None:
-                            params.append(last_id)
-                        params.extend(predicate_params)
-                        params.append(batch_size)
-                        cur.execute(
-                            "SELECT d.* FROM devices d WHERE "
-                            + cursor_clause
-                            + "("
-                            + " OR ".join(predicates)
-                            + ") ORDER BY d.id ASC LIMIT %s",
-                            tuple(params),
-                        )
-                        rows = [dict(row) for row in cur.fetchmany(batch_size)]
+                        rows = [dict(row) for row in stream.fetchmany(batch_size)]
                         if not rows:
                             break
-                        last_id = rows[-1].get("id")
                         device_ids = [int(row["id"]) for row in rows if row.get("id") is not None]
                         interfaces = self._topology_interfaces_for_batch(cur, device_ids)
                         yield rows, interfaces
+                finally:
+                    try:
+                        stream.close()
+                    except Exception as exc:  # never mask the original error or early close
+                        logger.debug("Topology candidate cursor close failed: {}", exc)
 
     def query_device_topology_view(self, device_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
         """Read aggregated active vulnerabilities per device from the view.

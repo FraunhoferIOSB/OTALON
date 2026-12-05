@@ -65,13 +65,23 @@ class ProtoHashResolver:
         return [self._cache.get(h, h) for h in hash_values]
 
     def matching_hashes(self, needle: str) -> list[str]:
-        """Return cached vocabulary hashes whose display contains ``needle``.
+        """Return vocabulary hashes whose display contains ``needle``.
 
-        Matching is case-insensitive literal substring matching. Refreshing
-        uses the same TTL and failure behavior as ordinary hash resolution.
+        Matching is case-insensitive literal substring matching. A valid
+        complete cache answers directly. Otherwise a scoped literal lookup is
+        read from InfluxDB; that partial result is returned only and never
+        stored in the cache or used to advance the refresh clock. If the
+        lookup fails, the existing cache (possibly stale or empty) answers, as
+        ordinary resolution does after a failed refresh.
         """
-        self._refresh()
         folded = needle.lower()
+        now = time.monotonic()
+        if not (self._last_refresh > 0.0 and now - self._last_refresh < self._ttl):
+            try:
+                scoped = self._influx_repo.query_matching_protocols(needle)
+                return [proto_series_hash(p) for p in scoped if folded in p.lower()]
+            except Exception as exc:
+                logger.warning("ProtoHashResolver scoped lookup failed: {}", exc)
         return [hash_value for hash_value, display in self._cache.items() if folded in display.lower()]
 
     def refresh(self) -> None:

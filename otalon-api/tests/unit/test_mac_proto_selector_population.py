@@ -51,6 +51,10 @@ class FakeInflux:
         pool = [i for i in self.ids if not (kw.get("exclude_multicast_mac") and is_excluded_mac(i))]
         if kw.get("allowed_ids") is not None:
             pool = [i for i in pool if i in kw["allowed_ids"]]
+        if kw.get("selected_mac_ids") is not None:
+            # Case-insensitive selected-MAC predicate, applied before count/page.
+            selected = {s.lower() for s in kw["selected_mac_ids"]}
+            pool = [i for i in pool if i.lower() in selected]
         pool.sort(reverse=kw.get("direction") == "desc")
         page = pool[kw["offset"] : kw["offset"] + kw["limit"]]
         return SimpleNamespace(

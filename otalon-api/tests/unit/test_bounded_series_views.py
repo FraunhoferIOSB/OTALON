@@ -20,12 +20,17 @@ class _Vocabulary:
     def __init__(self, values: list[str]) -> None:
         self.values = values
         self.calls = 0
+        self.scoped_needles: list[str] = []
 
     def query_distinct_tags(self, *, measurement: str, tag: str) -> list[str]:
         assert measurement == "proto_traffic"
         assert tag == "protocol"
         self.calls += 1
         return self.values
+
+    def query_matching_protocols(self, needle: str) -> list[str]:
+        self.scoped_needles.append(needle)
+        return [value for value in self.values if needle.lower() in value.lower()]
 
 
 class _RecordingPostgres:
@@ -128,6 +133,9 @@ def test_protocol_display_search_is_global_and_literal_before_page() -> None:
     assert call["states"] == ["NoBounds", "BoundViolation"]
     assert call["protocol_hashes"] == [proto_series_hash(matching_protocol)]
     assert call["query"] == "IPv4:TCP\\%\\_"
+    assert vocabulary.scoped_needles == ["IPv4:TCP%_"]
+    # Rendering the returned hash still needs the ordinary complete vocabulary.
+    # The scoped search result must not pretend to be a complete resolver cache.
     assert vocabulary.calls == 1
     assert call["feature_map"]["conn"] == [
         "packet_count",
@@ -334,13 +342,25 @@ def test_existing_feature_extraction_precedence_uses_real_json_shapes() -> None:
 def test_resolver_matching_uses_cache_ttl_and_keeps_raw_fallback_on_failure() -> None:
     vocabulary = _Vocabulary(["Ethernet:IPv4:TCP", "Ethernet:ARP"])
     resolver = ProtoHashResolver(cast(Any, vocabulary), ttl_seconds=60)
+    # Cold cache: scoped lookups only; the partial result never completes the cache.
     matching = resolver.matching_hashes("ipv4:tcp")
     assert matching == [proto_series_hash("Ethernet:IPv4:TCP")]
-    resolver.matching_hashes("ARP")
+    assert vocabulary.calls == 0
+    assert vocabulary.scoped_needles == ["ipv4:tcp"]
+    assert resolver._cache == {} and resolver._last_refresh == 0.0
+
+    # A complete cache within TTL answers without any further lookup.
+    resolver.refresh()
     assert vocabulary.calls == 1
+    assert resolver.matching_hashes("ARP") == [proto_series_hash("Ethernet:ARP")]
+    assert vocabulary.calls == 1
+    assert vocabulary.scoped_needles == ["ipv4:tcp"]
 
     class BrokenVocabulary:
         def query_distinct_tags(self, **_kwargs: Any) -> list[str]:
+            raise RuntimeError("synthetic lookup unavailable")
+
+        def query_matching_protocols(self, _needle: str) -> list[str]:
             raise RuntimeError("synthetic lookup unavailable")
 
     broken = ProtoHashResolver(cast(Any, BrokenVocabulary()))

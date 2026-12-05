@@ -347,7 +347,10 @@ def test_candidate_sql_bounds_or_keys_preserves_all_interfaces_and_exact_ip_form
     candidate_rows = [row for rows, _interfaces in candidate_batches for row in rows]
     admitted_ids = [row["id"] for row in candidate_rows]
     assert set(admitted_ids) == set(range(1, 262)) | {263}
-    assert admitted_ids.count(261) == 2
+    # The single UNION relation yields each admitted device exactly once; the
+    # former per-chunk duplicate of the dual-key row is redundant by design.
+    assert admitted_ids.count(261) == 1
+    assert admitted_ids == sorted(admitted_ids)
     assert 262 not in admitted_ids
     assert 264 not in admitted_ids
     first_device_interfaces = next(
@@ -359,31 +362,32 @@ def test_candidate_sql_bounds_or_keys_preserves_all_interfaces_and_exact_ip_form
     assert normalized_device["id"] == 131
     assert all(len(rows) <= 250 for rows, _interfaces in candidate_batches)
 
+    # One scoped UNION relation covers every key (130+ IPs and 130 MACs) in a
+    # single statement; there is no per-250-key chunk repetition.
     predicate_statements = [
         (statement, params)
         for statement, params in repository.instrumentation.executions
-        if "FROM devices d WHERE" in statement and "ORDER BY d.id ASC LIMIT %s" in statement
+        if "JOIN devices d ON d.id = c.device_id" in statement and "ORDER BY d.id ASC" in statement
     ]
-    assert predicate_statements
-    assert all("EXISTS (SELECT 1 FROM network_interfaces ni" in statement for statement, _ in predicate_statements)
-    observed_predicates = set()
-    per_chunk_sizes = []
-    for _statement, params in predicate_statements:
-        arrays = [value for value in params if isinstance(value, list)]
-        chunk_size = sum(len(values) for values in arrays)
-        per_chunk_sizes.append(chunk_size)
-        assert 0 < chunk_size <= 250
-        for values in arrays:
-            observed_predicates.update(values)
-        assert params[-1] == 250
-    assert max(per_chunk_sizes) == 250
-    assert observed_predicates == set(query_ips) | set(query_macs)
-    assert any(
+    assert len(predicate_statements) == 1
+    statement, params = predicate_statements[0]
+    assert "FROM unnest(%s::text[]) AS ip_keys(ip_key)" in statement
+    assert "FROM unnest(%s::text[]) AS mac_keys(mac_key)" in statement
+    assert "UNION" in statement
+    assert "EXISTS (SELECT 1 FROM network_interfaces ni" not in statement
+    arrays = [value for value in params if isinstance(value, list)]
+    assert len(arrays) == 2
+    assert set(arrays[0]) == set(query_ips)
+    assert set(arrays[1]) == set(query_macs)
+    assert set().union(*arrays) == set(query_ips) | set(query_macs)
+    assert len(query_ips) + len(query_macs) > 250
+    assert (
         "CASE WHEN masklen(ni.ipv4_address) = 32 THEN host(ni.ipv4_address)" in statement
-        and "ELSE ni.ipv4_address::text END) = ANY(%s)" in statement
-        for statement, _params in predicate_statements
+        and "ELSE ni.ipv4_address::text END) = ip_keys.ip_key" in statement
     )
-    assert any("lower(replace(regexp_replace" in statement for statement, _params in predicate_statements)
+    assert "lower(replace(regexp_replace" in statement and "= mac_keys.mac_key" in statement
+    # Only the interface batch reads follow the single named-cursor fetch stream.
+    assert all(length <= 250 for length in repository.instrumentation.fetch_lengths)
     assert emitted_prefix not in query_ips
 
     # Compare the independent legacy loader and scoped loader using exact emitted keys.

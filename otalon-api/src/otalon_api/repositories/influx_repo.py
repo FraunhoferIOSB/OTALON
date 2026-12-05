@@ -303,12 +303,19 @@ class InfluxRepository:
         allowed_ids: Optional[List[str]] = None,
         excluded_ids: Optional[List[str]] = None,
         exclude_multicast_mac: bool = False,
+        selected_mac_ids: Optional[List[str]] = None,
     ) -> SelectorDistinctPage:
         """Return a database-paged normalized ID set and its exact total.
 
         The single statement counts and pages the same filtered population. It
         parses at most ``limit`` identities plus the joined total row and lets
         query and result errors propagate to the caller.
+
+        ``selected_mac_ids`` is an optional case-insensitive allow list
+        (``LOWER(series_id) IN (...)``) applied before counting and paging; the
+        original spelling of each matched identity is returned. Unlike
+        ``allowed_ids`` (exact, case-sensitive) it is only valid for
+        ``mac_traffic/mac_address``.
         """
         from datetime import datetime
 
@@ -378,8 +385,15 @@ class InfluxRepository:
                     normalized.append(clean_value)
             return list(dict.fromkeys(normalized))
 
+        if selected_mac_ids is not None and not isinstance(selected_mac_ids, list):
+            raise ValueError("selected_mac_ids must be a list of identities")
+        if selected_mac_ids is not None and (measurement, id_tag) != ("mac_traffic", "mac_address"):
+            raise ValueError("selected_mac_ids is only valid for mac_traffic/mac_address")
         normalized_allowed = normalize_filter_ids(allowed_ids, "allowed_ids")
         normalized_excluded = normalize_filter_ids(excluded_ids, "excluded_ids")
+        normalized_selected_macs = normalize_filter_ids(selected_mac_ids, "selected_mac_ids")
+        if normalized_selected_macs is not None:
+            normalized_selected_macs = list(dict.fromkeys(value.lower() for value in normalized_selected_macs))
         quoted_measurement = f'"{measurement}"'
         quoted_tag = f'"{id_tag}"'
         time_filter = f"time >= {_sql_quote(start_sql)} AND time <= {_sql_quote(stop_sql)}"
@@ -410,6 +424,12 @@ class InfluxRepository:
             if normalized_allowed:
                 quoted_allowed = ", ".join(_sql_quote(value) for value in normalized_allowed)
                 predicates.append(f"series_id IN ({quoted_allowed})")
+            else:
+                predicates.append("FALSE")
+        if normalized_selected_macs is not None:
+            if normalized_selected_macs:
+                quoted_selected = ", ".join(_sql_quote(value) for value in normalized_selected_macs)
+                predicates.append(f"LOWER(series_id) IN ({quoted_selected})")
             else:
                 predicates.append("FALSE")
         if normalized_excluded:
@@ -784,6 +804,33 @@ class InfluxRepository:
             )
             return []
         return tags
+
+    def query_matching_protocols(self, needle: str) -> List[str]:
+        """Return distinct ``proto_traffic`` protocol labels containing ``needle``.
+
+        The match is a case-insensitive literal substring evaluated in SQL
+        (``POSITION(LOWER(needle) IN LOWER(TRIM(protocol)))``); no
+        ``LIKE``/regex metacharacter semantics apply and the vocabulary is
+        never read in full. The needle itself is not trimmed, matching
+        :meth:`ProtoHashResolver.matching_hashes`. Errors propagate.
+
+        Args:
+            needle: Search text (at most 200 characters).
+
+        Returns:
+            A sorted list of distinct matching protocol labels.
+        """
+        if not isinstance(needle, str) or len(needle) > 200:
+            raise ValueError("needle must be a string of at most 200 characters")
+        folded = needle.lower()
+        label = 'TRIM(CAST("protocol" AS VARCHAR))'
+        query = (
+            f'SELECT DISTINCT {label} AS protocol FROM "proto_traffic" '
+            f'WHERE "protocol" IS NOT NULL AND POSITION({_sql_quote(folded)} IN LOWER({label})) > 0'
+        )
+        result = self._client.query(query, database=self.database)
+        df = result.to_pandas() if hasattr(result, "to_pandas") else pd.DataFrame()
+        return _distinct_values(df, "protocol")
 
     def query_timeseries_multi_ids_chunked(
         self,
