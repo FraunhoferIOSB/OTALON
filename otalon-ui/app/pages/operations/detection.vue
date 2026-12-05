@@ -797,6 +797,7 @@
           data-test="bound-review-table"
           @row-click="(_evt: unknown, row: BoundReviewSeriesSummary) => openBound(row)"
           @request="onBoundTableRequest"
+          @update:pagination="onBoundTableRequest({ pagination: $event })"
         >
           <template #body-cell-module="props"
             ><q-td :props="props" data-test="bound-module-cell">
@@ -884,6 +885,7 @@
                 data-test="bound-review-child-table"
                 @row-click="(_evt: unknown, row: BoundReviewSeriesSummary) => openBound(row)"
                 @request="onBoundChildTableRequest"
+                @update:pagination="onBoundChildTableRequest({ pagination: $event })"
               >
                 <template #body-cell-module="props"><q-td :props="props">{{ friendlyModuleLabel(props.row.module) }}</q-td></template>
                 <template #body-cell-state="props"><q-td :props="props"><CdStateBadge :kind="stateBadgeKind(props.row.state)" :label="displayBoundState(props.row.state)" /></q-td></template>
