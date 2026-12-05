@@ -457,7 +457,7 @@ export const useDetectionStore = defineStore('detection', {
       this.boundedReviewPageError = null
       this.boundedReviewGroupsError = null
       this.boundedReviewChildError = null
-      this.boundedReviewPage = null
+      if (filterChanged) this.boundedReviewPage = null
       this.boundedReviewGroups = null
       this.boundedReviewChildGroup = null
       this.boundedReviewChildPage = null
@@ -651,7 +651,6 @@ export const useDetectionStore = defineStore('detection', {
       this.boundedReviewChildGroup = group
       this.boundedReviewChildOffset = offset
       if (!isSameGroup) this.boundedReviewChildPage = null
-      else if (this.boundedReviewChildPage?.offset !== offset) this.boundedReviewChildPage = null
       this.boundedReviewChildError = null
       this.boundedReviewChildLoading = true
       const params = boundedReviewWindowParams(this.boundedReviewQuery)
