@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -222,3 +224,111 @@ def test_live_mac_page_pushes_selected_mac_predicate_before_count_and_keeps_orig
     sql = client.queries[0]
     counted_at = sql.index("counted AS")
     assert MAC in sql[:counted_at].lower()
+
+
+UDP_PROTOCOL = "Ethernet:IPv4:UDP"
+
+
+class _GatedProtocolRepo:
+    """Fake Influx repository whose scoped protocol lookup blocks on an Event gate.
+
+    The first lookup sets ``first_entered`` and the second sets ``second_entered``
+    (a second lookup means the concurrent calls were NOT coalesced). Every lookup
+    then waits for ``release``; when ``fail`` is set it raises after the gate.
+    """
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.needles: list[str] = []
+        self.first_entered = threading.Event()
+        self.second_entered = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+
+    def query_matching_protocols(self, needle: str) -> list[str]:
+        with self._lock:
+            self.needles.append(needle)
+            count = len(self.needles)
+        if count == 1:
+            self.first_entered.set()
+        elif count == 2:
+            self.second_entered.set()
+        assert self.release.wait(timeout=5.0), "test gate was never released"
+        if self.fail:
+            raise RuntimeError("scoped lookup failed")
+        return [PROTOCOL, UDP_PROTOCOL]
+
+    def query_distinct_tags(self, measurement: str, tag: str) -> list[str]:
+        return [PROTOCOL, UDP_PROTOCOL]
+
+
+def _concurrent_matching_hashes(repo: _GatedProtocolRepo, resolver: ProtoHashResolver, needle: str) -> list[list[str]]:
+    """Issue the same lookup from two worker threads while the first query is held open.
+
+    The second caller starts only after the first query is in flight. A short
+    grace period then lets it reach the resolver; if it issues its own query it
+    trips ``second_entered`` before the gate is released.
+    """
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(resolver.matching_hashes, needle)
+            assert repo.first_entered.wait(timeout=5.0), "first lookup never started"
+            second = pool.submit(resolver.matching_hashes, needle)
+            joined_as_duplicate_query = repo.second_entered.wait(timeout=0.3)
+        finally:
+            repo.release.set()
+        results = [first.result(timeout=5.0), second.result(timeout=5.0)]
+    assert not joined_as_duplicate_query, "second concurrent caller issued its own scoped query"
+    return results
+
+
+def test_concurrent_identical_needle_lookups_share_one_query_without_retaining_cache() -> None:
+    repo = _GatedProtocolRepo()
+    resolver = ProtoHashResolver(repo)  # type: ignore[arg-type]
+
+    first, second = _concurrent_matching_hashes(repo, resolver, "TCP")
+
+    # Exactly one simultaneous query served both callers, each with the full result.
+    assert repo.needles == ["TCP"]
+    assert first == second == [proto_series_hash(PROTOCOL)]
+    assert first is not second  # callers never share a mutable list
+    # The partial scoped result is never retained or used to advance the refresh clock.
+    assert resolver._cache == {}
+    assert resolver._last_refresh == 0.0
+
+    # Coalescing covers only simultaneous calls: a later call must query again.
+    assert resolver.matching_hashes("TCP") == [proto_series_hash(PROTOCOL)]
+    assert repo.needles == ["TCP", "TCP"]
+    assert resolver._cache == {}
+    assert resolver._last_refresh == 0.0
+
+
+def test_concurrent_lookup_failure_reaches_all_callers_as_fallback_and_clears_inflight_state() -> None:
+    repo = _GatedProtocolRepo(fail=True)
+    resolver = ProtoHashResolver(repo)  # type: ignore[arg-type]
+
+    first, second = _concurrent_matching_hashes(repo, resolver, "TCP")
+
+    # One failed query; both callers fall back to the (empty) cache exactly like a single caller.
+    assert repo.needles == ["TCP"]
+    assert first == second == []
+    assert resolver._cache == {} and resolver._last_refresh == 0.0
+
+    # The failed in-flight entry must not linger: the next call queries again and can succeed.
+    repo.fail = False
+    assert resolver.matching_hashes("TCP") == [proto_series_hash(PROTOCOL)]
+    assert repo.needles == ["TCP", "TCP"]
+
+
+def test_complete_cache_still_answers_matching_hashes_without_scoped_query() -> None:
+    repo = _GatedProtocolRepo()
+    repo.release.set()
+    resolver = ProtoHashResolver(repo)  # type: ignore[arg-type]
+    resolver.refresh()
+    assert resolver._last_refresh > 0.0
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(resolver.matching_hashes, ["tcp", "TCP"]))
+
+    assert results == [[proto_series_hash(PROTOCOL)]] * 2
+    assert repo.needles == []

@@ -7,7 +7,9 @@ stable ``proto_series_hash`` used by the detection pipeline.
 
 from __future__ import annotations
 
+import threading
 import time
+from concurrent.futures import Future
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -32,6 +34,8 @@ class ProtoHashResolver:
         self._ttl = max(0.0, ttl_seconds)
         self._cache: dict[str, str] = {}
         self._last_refresh: float = 0.0
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, Future[tuple[str, ...]]] = {}
 
     def resolve(self, hash_value: str) -> str:
         """Return the plaintext protocol for a hash, or the hash on unknown.
@@ -78,11 +82,35 @@ class ProtoHashResolver:
         now = time.monotonic()
         if not (self._last_refresh > 0.0 and now - self._last_refresh < self._ttl):
             try:
-                scoped = self._influx_repo.query_matching_protocols(needle)
+                scoped = self._scoped_lookup(needle)
                 return [proto_series_hash(p) for p in scoped if folded in p.lower()]
             except Exception as exc:
                 logger.warning("ProtoHashResolver scoped lookup failed: {}", exc)
         return [hash_value for hash_value, display in self._cache.items() if folded in display.lower()]
+
+    def _scoped_lookup(self, needle: str) -> tuple[str, ...]:
+        """Single-flight the scoped query per exact needle; results are never retained."""
+        with self._inflight_lock:
+            future = self._inflight.get(needle)
+            leader = future is None
+            if future is None:
+                future = self._inflight[needle] = Future()
+        if not leader:
+            return future.result()
+        result: tuple[str, ...] = ()
+        error: BaseException | None = None
+        try:
+            result = tuple(self._influx_repo.query_matching_protocols(needle))
+        except BaseException as exc:
+            error = exc
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(needle, None)
+            if error is None:
+                future.set_result(result)
+            else:
+                future.set_exception(error)
+        return future.result()
 
     def refresh(self) -> None:
         """Force an immediate cache refresh from InfluxDB."""
