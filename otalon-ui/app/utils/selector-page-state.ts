@@ -124,9 +124,12 @@ export async function loadSelectorPage(
   const request = ++sequence.page
   const controller = new AbortController()
   pageControllers.set(store, controller)
+  // Cold protocol vocabulary resolution predates this page lifecycle and may take
+  // more than 15 seconds. Keep its former finite transport budget without retries.
+  const timeoutMs = store.selectorQuery.source === 'proto_traffic' ? 60_000 : 15_000
   const deadline = setTimeout(() => {
-    controller.abort(Object.assign(new Error('Request timed out after 15000ms'), { name: 'TimeoutError' }))
-  }, 15_000)
+    controller.abort(Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), { name: 'TimeoutError' }))
+  }, timeoutMs)
   const queryRevision = sequence.query
   const boundedLimit = Math.max(1, Math.min(250, Math.floor(limit)))
   const boundedOffset = Math.max(0, Math.floor(offset))
@@ -164,7 +167,7 @@ export async function loadSelectorPage(
     const page = await useApi().get<SelectorPageResponse>(
       '/api/v1/timeseries/selectors/page',
       params,
-      { signal: controller.signal, timeout: 15_000, retry: 0 },
+      { signal: controller.signal, timeout: timeoutMs, retry: 0 },
     )
     if (sequence.page !== request || sequence.query !== queryRevision) return
 

@@ -185,7 +185,7 @@ describe('bounded selector source stores', () => {
       direction: 'asc',
       limit: 50,
       offset: 0,
-    }, PAGE_REQUEST_OPTIONS)
+    }, { ...PAGE_REQUEST_OPTIONS, timeout: name === 'proto_traffic' ? 60_000 : 15_000 })
   })
 
   it('sends repeated filter/scope arrays, preserves explicit empty scope, and resets changed queries', async () => {

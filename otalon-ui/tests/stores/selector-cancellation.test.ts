@@ -284,7 +284,7 @@ describe.each(sources)('selector page cancellation: $name store', ({ name, creat
     expect(store.selectorPageError).toBeNull()
   })
 
-  it('passes signal, a 15000ms timeout, and zero retries on every page read', async () => {
+  it('passes a source-appropriate finite timeout and zero retries on every page read', async () => {
     const store = create()
     const first = store.loadSelectorPage()
     const second = store.loadSelectorPage(50, 50)
@@ -295,7 +295,7 @@ describe.each(sources)('selector page cancellation: $name store', ({ name, creat
     expect(pageCalls).toHaveLength(3)
     for (const call of pageCalls) {
       expect(call.url).toBe(PAGE_URL)
-      expect(call.options).toEqual({ signal: expect.any(AbortSignal), timeout: 15_000, retry: 0 })
+      expect(call.options).toEqual({ signal: expect.any(AbortSignal), timeout: name === 'proto_traffic' ? 60_000 : 15_000, retry: 0 })
       expect(Object.keys(call.options!).sort()).toEqual(['retry', 'signal', 'timeout'])
     }
   })
@@ -310,16 +310,17 @@ describe.each(sources)('selector page cancellation: $name store', ({ name, creat
 
     vi.useFakeTimers()
     const read = store.refreshSelectorPage()
-    expect(pageCalls[1]!.options?.timeout).toBe(15_000)
+    const timeoutMs = name === 'proto_traffic' ? 60_000 : 15_000
+    expect(pageCalls[1]!.options?.timeout).toBe(timeoutMs)
     expect(store.selectorPageLoading).toBe(true)
 
-    await vi.advanceTimersByTimeAsync(14_999)
+    await vi.advanceTimersByTimeAsync(timeoutMs - 1)
     expect(store.selectorPageLoading).toBe(true)
     expect(store.selectorPageError).toBeNull()
 
     await vi.advanceTimersByTimeAsync(1)
     await read
-    expect(store.selectorPageError).toBe('Request timed out after 15000ms')
+    expect(store.selectorPageError).toBe(`Request timed out after ${timeoutMs}ms`)
     expect(store.selectorPageLoading).toBe(false)
     expect(store.selectorPage).toEqual(valid)
   })
