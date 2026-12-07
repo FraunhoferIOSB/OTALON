@@ -304,6 +304,7 @@ class InfluxRepository:
         excluded_ids: Optional[List[str]] = None,
         exclude_multicast_mac: bool = False,
         selected_mac_ids: Optional[List[str]] = None,
+        metadata_match_mac_ids: Optional[List[str]] = None,
     ) -> SelectorDistinctPage:
         """Return a database-paged normalized ID set and its exact total.
 
@@ -389,11 +390,25 @@ class InfluxRepository:
             raise ValueError("selected_mac_ids must be a list of identities")
         if selected_mac_ids is not None and (measurement, id_tag) != ("mac_traffic", "mac_address"):
             raise ValueError("selected_mac_ids is only valid for mac_traffic/mac_address")
+        if metadata_match_mac_ids is not None and (measurement, id_tag) != ("mac_traffic", "mac_address"):
+            raise ValueError("metadata_match_mac_ids is only valid for mac_traffic/mac_address")
+        if metadata_match_mac_ids is not None:
+            if not isinstance(metadata_match_mac_ids, list):
+                raise ValueError("metadata_match_mac_ids must be a list of identities")
+            if len(metadata_match_mac_ids) > 250:
+                raise ValueError("metadata_match_mac_ids accepts at most 250 identities")
+            if not q:
+                raise ValueError("metadata_match_mac_ids requires a non-empty q")
         normalized_allowed = normalize_filter_ids(allowed_ids, "allowed_ids")
         normalized_excluded = normalize_filter_ids(excluded_ids, "excluded_ids")
         normalized_selected_macs = normalize_filter_ids(selected_mac_ids, "selected_mac_ids")
         if normalized_selected_macs is not None:
             normalized_selected_macs = list(dict.fromkeys(value.lower() for value in normalized_selected_macs))
+        normalized_metadata_macs: Optional[List[str]] = None
+        if metadata_match_mac_ids is not None:
+            if any(not isinstance(value, str) or len(value) > 512 for value in metadata_match_mac_ids):
+                raise ValueError("metadata_match_mac_ids values must be strings of at most 512 characters")
+            normalized_metadata_macs = list(dict.fromkeys(value.lower() for value in metadata_match_mac_ids if value))
         quoted_measurement = f'"{measurement}"'
         quoted_tag = f'"{id_tag}"'
         time_filter = f"time >= {_sql_quote(start_sql)} AND time <= {_sql_quote(stop_sql)}"
@@ -418,8 +433,25 @@ class InfluxRepository:
             )
 
         predicates = ["series_id <> ''"]
-        if q:
+        if q and normalized_metadata_macs is not None:
+            metadata_match = (
+                "LOWER(series_id) IN ("
+                + (
+                    ", ".join(_sql_quote(value) for value in normalized_metadata_macs)
+                    if normalized_metadata_macs
+                    else "NULL"
+                )
+                + ")"
+            )
+            predicates.append(f"(POSITION(LOWER({_sql_quote(q)}) IN LOWER(series_id)) > 0 OR {metadata_match})")
+        elif q:
             predicates.append(f"POSITION(LOWER({_sql_quote(q)}) IN LOWER(series_id)) > 0")
+        elif normalized_metadata_macs is not None:
+            if normalized_metadata_macs:
+                quoted_metadata = ", ".join(_sql_quote(value) for value in normalized_metadata_macs)
+                predicates.append(f"LOWER(series_id) IN ({quoted_metadata})")
+            else:
+                predicates.append("FALSE")
         if normalized_allowed is not None:
             if normalized_allowed:
                 quoted_allowed = ", ".join(_sql_quote(value) for value in normalized_allowed)

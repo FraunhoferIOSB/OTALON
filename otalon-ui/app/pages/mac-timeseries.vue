@@ -718,6 +718,10 @@ onUnmounted(() => {
   frequencyStore.clear()
 })
 
+onBeforeUnmount(() => {
+  macSourcesStore.cancelSelectorPage()
+})
+
 provideChatContext(() => {
   const contrib = buildMacTimeseriesContribution({
     macs: selectorMacs.value.map((m) => ({ mac: m.mac, name: m.name, state: m.state })),

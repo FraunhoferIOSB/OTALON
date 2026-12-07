@@ -40,11 +40,17 @@ export interface UseApiOptions {
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
+export interface ApiGetOptions {
+  signal?: AbortSignal
+  timeout?: number
+  retry?: number
+}
+
 /**
  * Return type for the useApi composable.
  */
 export interface UseApiReturn {
-  get: <T>(url: string, params?: Record<string, unknown>) => Promise<T>
+  get: <T>(url: string, params?: Record<string, unknown>, options?: ApiGetOptions) => Promise<T>
   post: <T>(url: string, body?: unknown) => Promise<T>
   put: <T>(url: string, body?: unknown) => Promise<T>
   patch: <T>(url: string, body?: unknown) => Promise<T>
@@ -147,8 +153,8 @@ export function useApi(options?: UseApiOptions): UseApiReturn {
    * @returns Typed response data.
    * @throws {ApiError} On HTTP or network errors.
    */
-  function get<T>(url: string, params?: Record<string, unknown>): Promise<T> {
-    return request<T>('GET', url, { params })
+  function get<T>(url: string, params?: Record<string, unknown>, options?: ApiGetOptions): Promise<T> {
+    return request<T>('GET', url, { params, ...options })
   }
 
   /**

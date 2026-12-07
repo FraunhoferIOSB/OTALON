@@ -55,6 +55,10 @@ class FakeInflux:
             # Case-insensitive selected-MAC predicate, applied before count/page.
             selected = {s.lower() for s in kw["selected_mac_ids"]}
             pool = [i for i in pool if i.lower() in selected]
+        if kw.get("metadata_match_mac_ids") is not None:
+            metadata_matches = {s.lower() for s in kw["metadata_match_mac_ids"]}
+            needle = str(kw.get("q") or "").lower()
+            pool = [i for i in pool if needle in i.lower() or i.lower() in metadata_matches]
         pool.sort(reverse=kw.get("direction") == "desc")
         page = pool[kw["offset"] : kw["offset"] + kw["limit"]]
         return SimpleNamespace(
@@ -287,7 +291,7 @@ def test_mac_q_name_ip_sort_nulls_last_and_global_q() -> None:
     assert [i.ip for i in ip_desc.items] == ["192.168.0.4", "192.168.0.2", None]
     q = pop.page(make_request("mac_traffic", q="ALPHA"))
     assert q.total == 1 and q.items[0].series_id == "aa:00:00:00:00:04"
-    assert q.work_scope == "global_metadata_scan"
+    assert q.work_scope == "database_page"
     ipq = pop.page(make_request("mac_traffic", q="192.168.0.2"))
     assert [i.series_id for i in ipq.items] == ["aa:00:00:00:00:02"]
 
@@ -346,7 +350,7 @@ def test_rank_pass_buffer_never_exceeds_batch_and_page_is_globally_sorted(case: 
         kwargs: dict[str, Any] = {"sort": "state"}
         expected = sorted(ids)
     elif case == "identity_desc_q":
-        kwargs = {"sort": "identity", "direction": "desc", "q": "a0:"}
+        kwargs = {"sort": "identity", "direction": "desc", "q": "a0:", "state": "normal"}
         expected = sorted(ids, reverse=True)
     else:
         anomalous = ids[::3]

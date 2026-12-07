@@ -890,6 +890,10 @@ onUnmounted(() => {
   frequencyStore.clear()
 })
 
+onBeforeUnmount(() => {
+  connectionsStore.cancelSelectorPage()
+})
+
 provideChatContext(() => {
   const pktData = timeseriesStore.plotData['packet_count']
   const volData = timeseriesStore.plotData['total_volume']

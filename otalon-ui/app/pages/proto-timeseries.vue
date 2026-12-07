@@ -748,6 +748,10 @@ onUnmounted(() => {
   frequencyStore.clear()
 })
 
+onBeforeUnmount(() => {
+  protoSourcesStore.cancelSelectorPage()
+})
+
 provideChatContext(() => {
   const contrib = buildProtoTimeseriesContribution({
     protos: selectorProtos.value.map((p) => ({

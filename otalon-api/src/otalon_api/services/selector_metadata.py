@@ -108,6 +108,45 @@ class SelectorMetadata:
     def __init__(self, postgres_repo: MetadataRepository) -> None:
         self._repo = postgres_repo
 
+    def matching_mac_keys(self, needle: str) -> list[str] | None:
+        """Return first-winning metadata MAC keys matching literal selector text.
+
+        ``None`` is an explicit overflow marker. The global winner set is kept
+        only for exact first-winner deduplication; matching candidates remain
+        bounded to ``MAX_METADATA_KEYS``.
+        """
+        lowered = needle.lower()
+        seen: set[str] = set()
+        matches: list[str] = []
+        iterator = self._repo.iter_selector_metadata_batches()
+        try:
+            for devices, interfaces in iterator:
+                for device in devices:
+                    device_id = device.get("id")
+                    if device_id is None:
+                        continue
+                    name = _info_from(device).best_name()
+                    for iface in interfaces.get(int(device_id), []):
+                        raw_mac = iface.get("mac_address")
+                        if not raw_mac:
+                            continue
+                        key = str(raw_mac).lower()
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        raw_ip = iface.get("ipv4_address")
+                        if (name is not None and lowered in str(name).lower()) or (
+                            raw_ip is not None and lowered in str(raw_ip).lower()
+                        ):
+                            if len(matches) == MAX_METADATA_KEYS:
+                                return None
+                            matches.append(key)
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
+        return matches
+
     def resolve(self, *, ips: Sequence[str] = (), macs: Sequence[str] = ()) -> MetadataLookup:
         """Stream metadata batches and keep winners only for the supplied keys."""
         ip_keys = _distinct_endpoint_ips(ips)

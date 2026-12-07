@@ -69,6 +69,7 @@ interface SelectorSequences {
 }
 
 const sequences = new WeakMap<object, SelectorSequences>()
+const pageControllers = new WeakMap<object, AbortController>()
 
 function getSequences(store: object): SelectorSequences {
   let value = sequences.get(store)
@@ -119,7 +120,13 @@ export async function loadSelectorPage(
   limit = store.selectorQuery.limit,
 ): Promise<void> {
   const sequence = getSequences(store)
+  pageControllers.get(store)?.abort()
   const request = ++sequence.page
+  const controller = new AbortController()
+  pageControllers.set(store, controller)
+  const deadline = setTimeout(() => {
+    controller.abort(Object.assign(new Error('Request timed out after 15000ms'), { name: 'TimeoutError' }))
+  }, 15_000)
   const queryRevision = sequence.query
   const boundedLimit = Math.max(1, Math.min(250, Math.floor(limit)))
   const boundedOffset = Math.max(0, Math.floor(offset))
@@ -154,7 +161,11 @@ export async function loadSelectorPage(
   Object.assign(params, alarmGroupIdsWire(query.alarm_group_ids))
 
   try {
-    const page = await useApi().get<SelectorPageResponse>('/api/v1/timeseries/selectors/page', params)
+    const page = await useApi().get<SelectorPageResponse>(
+      '/api/v1/timeseries/selectors/page',
+      params,
+      { signal: controller.signal, timeout: 15_000, retry: 0 },
+    )
     if (sequence.page !== request || sequence.query !== queryRevision) return
 
     if (page.items.length === 0 && boundedOffset > 0 && page.offset >= page.total) {
@@ -168,10 +179,21 @@ export async function loadSelectorPage(
       store.selectorPageError = errorMessage(error)
     }
   } finally {
-    if (sequence.page === request && sequence.query === queryRevision) {
+    clearTimeout(deadline)
+    if (sequence.page === request) {
       store.selectorPageLoading = false
+      pageControllers.delete(store)
     }
   }
+}
+
+/** Abort the owned selector page read without touching selection or evidence reads. */
+export function cancelSelectorPage(store: SelectorStoreContext): void {
+  const sequence = getSequences(store)
+  sequence.page += 1
+  pageControllers.get(store)?.abort()
+  pageControllers.delete(store)
+  store.selectorPageLoading = false
 }
 
 /** Change population filters atomically and reset pagination to the first page. */

@@ -12,6 +12,9 @@ import type {
   SelectorSource,
 } from '~/types/api'
 
+/** Third `get` argument sent for every selector page read: abort signal, finite timeout, no retry. */
+const PAGE_REQUEST_OPTIONS = { signal: expect.any(AbortSignal), timeout: 15_000, retry: 0 }
+
 const get = vi.fn()
 const post = vi.fn()
 const put = vi.fn()
@@ -182,7 +185,7 @@ describe('bounded selector source stores', () => {
       direction: 'asc',
       limit: 50,
       offset: 0,
-    })
+    }, PAGE_REQUEST_OPTIONS)
   })
 
   it('sends repeated filter/scope arrays, preserves explicit empty scope, and resets changed queries', async () => {
@@ -215,12 +218,13 @@ describe('bounded selector source stores', () => {
       direction: 'desc',
       limit: 25,
       offset: 0,
-    })
+    }, PAGE_REQUEST_OPTIONS)
 
     await store.setSelectorQuery({ alarm_group_ids: ['00000000-0000-4000-8000-000000000001'] })
     expect(get).toHaveBeenLastCalledWith(
       '/api/v1/timeseries/selectors/page',
       expect.objectContaining({ alarm_group_ids: ['00000000-0000-4000-8000-000000000001'] }),
+      PAGE_REQUEST_OPTIONS,
     )
   })
 
@@ -287,6 +291,7 @@ describe('bounded selector source stores', () => {
     expect(get).toHaveBeenLastCalledWith(
       '/api/v1/timeseries/selectors/page',
       expect.objectContaining({ offset: 50, limit: 50 }),
+      PAGE_REQUEST_OPTIONS,
     )
     await store.setSelectorQuery({ q: 'not-current-page' })
     expect(store.selectorQuery.offset).toBe(0)

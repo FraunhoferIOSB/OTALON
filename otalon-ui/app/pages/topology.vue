@@ -1,10 +1,10 @@
 <template>
   <q-page class="time-toolbar-page">
-    <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate" />
+      <SharedTimeToolbarRow toolbar-class="col" @update="onTimeUpdate" />
 
-    <SharedErrorBanner :message="topologyStore.error" @retry="reload()" @dismiss="topologyStore.error = null" />
+    <SharedErrorBanner :message="topologyStore.error" @retry="reload(true)" @dismiss="topologyStore.error = null" />
 
-    <q-banner v-if="topologyStore.isTruncated" dense class="bg-warning text-dark q-mb-sm">
+    <q-banner v-if="topologyStore.isTruncated && !topologyNoticeDismissed" dense class="bg-warning text-dark q-mb-sm">
       <template #avatar>
         <q-icon name="filter_alt" />
       </template>
@@ -12,6 +12,9 @@
       displayed.
       <template #action>
         <q-btn flat dense no-caps label="Show more nodes" :disable="topologyStore.isLoading" @click="showMoreNodes()" />
+        <q-btn flat dense round icon="close" aria-label="Dismiss topology notice" @click="topologyNoticeDismissed = true">
+          <q-tooltip>Dismiss topology notice</q-tooltip>
+        </q-btn>
       </template>
     </q-banner>
 
@@ -318,11 +321,13 @@ const detailDialogOpen = ref(false)
 const DEFAULT_NODE_LIMIT = 100
 const NODE_LIMIT_STEP = 200
 const nodeLimit = ref(DEFAULT_NODE_LIMIT)
+const topologyNoticeDismissed = ref(false)
 
 /**
  * Reload topology data from the API using the current time parameters.
  */
-async function reload(): Promise<void> {
+async function reload(resetTopologyNotice = false): Promise<void> {
+  if (resetTopologyNotice) topologyNoticeDismissed.value = false
   const { start, stop } = appStore.freshApiTimeParams()
   await topologyStore.fetchGraph(start, stop, nodeLimit.value)
   await devicesStore.fetchDevices()
@@ -333,11 +338,11 @@ async function reload(): Promise<void> {
  */
 async function showMoreNodes(): Promise<void> {
   nodeLimit.value += NODE_LIMIT_STEP
-  await reload()
+  await reload(true)
 }
 
 onMounted(() => {
-  reload()
+  reload(true)
 })
 
 provideChatContext(() => {
@@ -419,7 +424,7 @@ useSse('topology', {
 watch(
   () => appStore.liveIntervalSeconds,
   () => {
-    reload()
+    reload(true)
   },
 )
 
@@ -511,7 +516,7 @@ function onEdgeClick(payload: { source: string; target: string; edge: Record<str
  * Handle time toolbar update events — reload graph data.
  */
 function onTimeUpdate(): void {
-  reload()
+  reload(true)
 }
 
 /**

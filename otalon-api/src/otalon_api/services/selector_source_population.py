@@ -6,8 +6,10 @@ applied before page slicing; nothing is cached across calls.
 
 Work scopes (disclosure, not measurement):
 
-* ``database_page``: default identity sort, no ``q``/state/selected group and
-  silent rows hidden. The LIVE page and total come from ONE SQL
+* ``database_page``: identity sort without state or silent rows, including
+  selected MAC groups and literal MAC text search with at most 250 matching
+  first-winning metadata keys. Metadata overflow falls back to the exact scan.
+  Empty MAC text is the same population as omitted text. The LIVE page and total come from ONE SQL
   ``query_selector_distinct_page`` call (limit <= 250); raw IDs are never
   enumerated. ``silent_profiled_total`` still streams canonical profile IDs
   (<= 250 per batch) and, for MAC, probes the SAME eligible live relation with
@@ -115,6 +117,7 @@ class _Call:
     stop: str
     mac_union: set[str] = field(default_factory=set)
     mac_selected: set[str] | None = None
+    metadata_match_mac_ids: list[str] | None = None
     proto_anomalous: set[str] = field(default_factory=set)
     proto_selected: set[str] | None = None
     scope: SelectorWorkScope = "database_page"
@@ -163,7 +166,16 @@ class SourceSelectorPopulation:
         self._load_alarm_scope(call)
 
         if self._is_fast_path(request):
-            items, total, silent_total = self._fast_page(call)
+            if call.module == "mac_traffic" and request.q:
+                metadata_matches = self._metadata.matching_mac_keys(request.q)
+                if metadata_matches is None:
+                    call.scope = "global_metadata_scan"
+                    items, total, silent_total = self._scan_page(call)
+                else:
+                    call.metadata_match_mac_ids = metadata_matches
+                    items, total, silent_total = self._fast_page(call)
+            else:
+                items, total, silent_total = self._fast_page(call)
         else:
             call.scope = "global_metadata_scan"
             items, total, silent_total = self._scan_page(call)
@@ -249,7 +261,7 @@ class SourceSelectorPopulation:
         selected_ok = request.alarm_group_id is None or request.source == "mac_traffic"
         return (
             request.sort == "identity"
-            and request.q is None
+            and (request.q is None or request.source == "mac_traffic")
             and request.state is None
             and selected_ok
             and not request.include_silent_profiled
@@ -274,6 +286,9 @@ class SourceSelectorPopulation:
                 # Case-insensitive selected-group predicate applied in SQL before count/page.
                 # ``allowed`` (silent-profile probe) stays exact and case-sensitive.
                 kwargs["selected_mac_ids"] = sorted(call.mac_selected)
+            if allowed is None and call.metadata_match_mac_ids is not None:
+                kwargs["q"] = request.q
+                kwargs["metadata_match_mac_ids"] = call.metadata_match_mac_ids
         return self._influx.query_selector_distinct_page(
             measurement=call.measurement,
             id_tag=call.id_tag,

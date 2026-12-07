@@ -9,6 +9,7 @@ import { defineStore } from 'pinia'
 import type { SourceIdsResponse } from '~/types/api'
 import {
   createSelectorPageState,
+  cancelSelectorPage,
   loadSelectorAlarmPage,
   loadSelectorDetail,
   loadSelectorPage,
@@ -118,6 +119,10 @@ export const useProtoSourcesStore = defineStore('protoSources', {
     /** Load or replace the bounded selector page using the current query. */
     loadSelectorPage(offset?: number, limit?: number): Promise<void> {
       return loadSelectorPage(this, offset, limit)
+    },
+
+    cancelSelectorPage(): void {
+      cancelSelectorPage(this)
     },
 
     /** Change bounded selector filters; population changes reset to offset zero. */
