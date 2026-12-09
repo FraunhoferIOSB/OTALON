@@ -8,18 +8,40 @@ member resolution, and the extended list_ids service method.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
 
 from otalon_api.domain.topology.uci import base_key_without_ports, is_wildcard_uci, match_uci_pattern, parse_uci
+from otalon_api.services import aggregation_service as aggregation
 
 UCI_TCP_A = "aa:bb:cc:dd:ee:01/aa:bb:cc:dd:ee:02/0//192.168.1.1//1234/80/Ethernet:IPv4:TCP"
 UCI_TCP_B = "aa:bb:cc:dd:ee:01/aa:bb:cc:dd:ee:02/0//192.168.1.1//5678/80/Ethernet:IPv4:TCP"
 UCI_TCP_C = "aa:bb:cc:dd:ee:01/aa:bb:cc:dd:ee:02/0//192.168.1.1//1234/443/Ethernet:IPv4:TCP"
 UCI_L2 = "aa:bb:cc:dd:ee:01/aa:bb:cc:dd:ee:02/0//////Ethernet:VLAN:PROFINET_RT"
 UCI_OTHER_HOST = "aa:bb:cc:dd:ee:03/aa:bb:cc:dd:ee:04/0//10.0.0.1//1234/80/Ethernet:IPv4:TCP"
+
+
+def test_stateless_grouping_parses_each_member_at_most_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = ["a/b/0/TCP/192.0.2.1//2/80/Proto/Detail", "a/b/0/TCP/192.0.2.1//1/80/Proto/Detail", "c", "c"]
+    calls: Counter[str] = Counter()
+
+    def counted(value: str):
+        calls[value] += 1
+        return parse_uci(value)
+
+    def counted_base(value: str):
+        p = counted(value)
+        return (*p[:6], p[8])
+
+    monkeypatch.setattr(aggregation, "parse_uci", counted)
+    monkeypatch.setattr(aggregation, "base_key_without_ports", counted_base)
+    service = aggregation.NetcapAggregationService(MagicMock(), MagicMock())
+    expected = {"a/b/0/TCP/192.0.2.1//*/80/Proto/Detail": sorted(inputs[:2]), "c////////": ["c", "c"]}
+    assert service._build_groups_stateless(inputs) == expected
+    assert sum(calls.values()) <= len(inputs)
 
 
 @pytest.mark.unit

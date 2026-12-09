@@ -10,6 +10,8 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pandas as pd
+import psycopg2.extensions
+import psycopg2.extras
 
 from otalon_api.api.schemas.timeseries import SelectorPageRequest
 from otalon_api.domain.netcap.models import proto_series_hash
@@ -360,6 +362,358 @@ def test_topology_candidate_statement_failure_propagates_and_closes_named_cursor
 
     assert log.closed_named == log.named and len(log.named) == 1
     assert log.fetch_sizes == []
+
+
+_JOINED_HEAD = (
+    "SELECT d.id, d.vendor, d.device_family, d.device_type, d.device_role, d.description, "
+    "i.id AS interface_id, i.mac_address, i.ipv4_address, i.ipv6_address, i.subnet, i.last_scan_at, "
+    "i.notes, i.source FROM devices d LEFT JOIN network_interfaces i ON i.device_id = d.id "
+    "WHERE d.id IN (SELECT ni.device_id FROM network_interfaces ni WHERE "
+)
+_JOINED_TAIL = ") ORDER BY d.id ASC, i.id ASC"
+_SET_SNAPSHOT = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+_STREAM_SAVEPOINT = "SAVEPOINT topology_candidate_stream"
+_STREAM_ROLLBACK = "ROLLBACK TO SAVEPOINT topology_candidate_stream"
+_STREAM_RELEASE = "RELEASE SAVEPOINT topology_candidate_stream"
+_DEVICE_FIELDS = ("id", "vendor", "device_family", "device_type", "device_role", "description")
+_INTERFACE_FIELDS = (
+    "id",
+    "device_id",
+    "mac_address",
+    "ipv4_address",
+    "ipv6_address",
+    "subnet",
+    "last_scan_at",
+    "notes",
+    "source",
+)
+_TEST_FETCH_ROWS = 7
+
+
+class _JoinedDataset:
+    """Synthetic inventory: device id -> interface count, with deterministic ordering traps."""
+
+    def __init__(self, interface_counts: dict[int, int]) -> None:
+        self.devices: dict[int, dict[str, Any]] = {}
+        self.interfaces: list[dict[str, Any]] = []
+        for device_id, count in sorted(interface_counts.items()):
+            self.devices[device_id] = {
+                **{field: f"{field}-{device_id}" for field in _DEVICE_FIELDS},
+                "id": device_id,
+                "unused_wide_column": "x" * 16,
+            }
+            # Stored in DESCENDING interface-id order so only the ordering contract can fix it.
+            for index in reversed(range(count)):
+                self.interfaces.append(
+                    {
+                        "id": 100_000 + device_id * 10 + index,
+                        "device_id": device_id,
+                        "mac_address": f"02:00:00:{device_id // 256:02x}:{device_id % 256:02x}:{index:02x}",
+                        "ipv4_address": f"10.{device_id // 256}.{device_id % 256}.{index + 1}",
+                        "ipv6_address": None,
+                        "subnet": "10.0.0.0/8",
+                        "last_scan_at": None,
+                        "notes": f"note-{index}",
+                        "source": "scan",
+                    }
+                )
+
+    def narrow(self, device_id: int) -> dict[str, Any]:
+        return {field: self.devices[device_id][field] for field in _DEVICE_FIELDS}
+
+    def interfaces_for(self, device_id: int) -> list[dict[str, Any]]:
+        return sorted((dict(row) for row in self.interfaces if row["device_id"] == device_id), key=lambda r: r["id"])
+
+    def joined_tuples(self, candidates: list[int]) -> list[tuple[Any, ...]]:
+        """What the DB returns for the joined statement: ORDER BY d.id, i.id; LEFT JOIN pads with NULLs."""
+        rows: list[tuple[Any, ...]] = []
+        for device_id in sorted(candidates):
+            device = tuple(self.devices[device_id][field] for field in _DEVICE_FIELDS)
+            interfaces = self.interfaces_for(device_id)
+            if not interfaces:
+                rows.append(device + (None,) * 8)
+            for interface in interfaces:
+                rows.append(device + tuple(interface[field] for field in _INTERFACE_FIELDS if field != "device_id"))
+        return rows
+
+    def expected_batches(self, candidates: list[int]) -> list[tuple[list[dict[str, Any]], dict[int, Any]]]:
+        ordered = sorted(candidates)
+        return [
+            (
+                [self.narrow(device_id) for device_id in ordered[start : start + 250]],
+                {device_id: self.interfaces_for(device_id) for device_id in ordered[start : start + 250]},
+            )
+            for start in range(0, len(ordered), 250)
+        ]
+
+    def row_count(self, device_ids: list[int]) -> int:
+        return sum(max(len(self.interfaces_for(device_id)), 1) for device_id in device_ids)
+
+
+class _JoinedLog(_TopologyLog):
+    def __init__(
+        self,
+        dataset: _JoinedDataset,
+        candidates: list[int],
+        *,
+        fail_execute: bool = False,
+        fail_fetch_at: int | None = None,
+        fail_interfaces: bool = False,
+    ) -> None:
+        super().__init__(total=0)
+        self.dataset = dataset
+        self.candidates = sorted(candidates)
+        self.fail_execute = fail_execute
+        self.fail_fetch_at = fail_fetch_at
+        self.fail_interfaces = fail_interfaces
+        self.cursor_kwargs: list[tuple[str | None, dict[str, Any]]] = []
+        self.joined_fetches = 0
+
+
+class _JoinedCursor(_FakeCursor):
+    def __init__(self, log: _JoinedLog, name: str | None) -> None:
+        super().__init__(log, name)
+        self.jlog = log
+        self.joined = False
+        self.pending: list[Any] = []
+
+    def execute(self, query: str, params: Any = None) -> None:
+        super().execute(query, params)
+        sql = str(query)
+        log = self.jlog
+        if self.cursor_name is not None:
+            self.joined = sql.startswith("SELECT d.id, d.vendor")
+            if self.joined:
+                if log.fail_execute:
+                    raise RuntimeError("joined statement failed")
+                self.pending = log.dataset.joined_tuples(log.candidates)
+            else:
+                self.pending = [dict(log.dataset.devices[device_id]) for device_id in log.candidates]
+        elif "FROM network_interfaces WHERE device_id" in sql:
+            if log.fail_interfaces:
+                raise RuntimeError("interface read failed")
+            self.pending = [row for device_id in params[0] for row in log.dataset.interfaces_for(device_id)]
+
+    def fetchmany(self, size: int) -> list[Any]:
+        self.jlog.fetch_sizes.append(size)
+        if self.joined:
+            self.jlog.joined_fetches += 1
+            if self.jlog.fail_fetch_at == self.jlog.joined_fetches:
+                raise RuntimeError("joined fetch failed")
+        rows, self.pending = self.pending[:size], self.pending[size:]
+        self.jlog.served += len(rows)
+        return rows
+
+    def fetchall(self) -> list[Any]:
+        rows, self.pending = self.pending, []
+        return rows
+
+
+class _JoinedConnection(_FakeConnection):
+    def cursor(self, name: str | None = None, **kwargs: Any) -> _FakeCursor:
+        assert isinstance(self.log, _JoinedLog)
+        self.log.cursor_kwargs.append((name, kwargs))
+        if name is not None:
+            self.log.named.append(name)
+        return _JoinedCursor(self.log, name)
+
+
+def _boundary_dataset() -> tuple[_JoinedDataset, list[int]]:
+    counts = {device_id: 0 if device_id % 4 == 0 else 1 + device_id % 3 for device_id in range(1, 521)}
+    # Multi-interface devices sit exactly on the 250-device batch boundaries.
+    counts.update({249: 2, 250: 4, 251: 2, 500: 3, 501: 2})
+    dataset = _JoinedDataset(counts)
+    return dataset, list(range(1, 521))
+
+
+def _joined_repo(
+    dataset: _JoinedDataset, candidates: list[int], monkeypatch: Any, **failures: Any
+) -> tuple[PostgresRepository, _JoinedLog]:
+    monkeypatch.setattr(PostgresRepository, "_TOPOLOGY_JOINED_FETCH_ROWS", _TEST_FETCH_ROWS)
+    log = _JoinedLog(dataset, candidates, **failures)
+    return _topology_repo(log, _JoinedConnection), log
+
+
+def _narrow(repo: PostgresRepository, ips: Any = ("10.0.0.1",), macs: Any = ()) -> Any:
+    return repo.iter_topology_candidate_devices(list(ips), list(macs), narrow_projection=True)
+
+
+def _project(batches: Any) -> list[tuple[list[dict[str, Any]], dict[int, Any]]]:
+    """Reduce yielded batches to the consumer-visible projection (fields the service reads)."""
+    return [
+        (
+            [{field: row[field] for field in _DEVICE_FIELDS} for row in rows],
+            {device_id: [dict(item) for item in items] for device_id, items in interfaces.items()},
+        )
+        for rows, interfaces in batches
+    ]
+
+
+def test_narrow_projection_uses_one_tuple_named_cursor_with_exact_left_join_statement(monkeypatch: Any) -> None:
+    dataset = _JoinedDataset({1: 2, 2: 0, 3: 1})
+    repo, log = _joined_repo(dataset, [1, 2, 3], monkeypatch)
+
+    list(_narrow(repo, ["10.0.0.2", "10.0.0.1", ""], ["AA-BB-CC-00-00-01"]))
+
+    named = [entry for entry in log.executions if entry[0] is not None]
+    assert len(named) == 1
+    name, statement, params = named[0]
+    assert statement == _JOINED_HEAD + _IP_EXPR + " OR " + _MAC_EXPR + _JOINED_TAIL
+    assert "LIMIT" not in statement and "UNION" not in statement and "d.*" not in statement
+    assert params == (["10.0.0.1", "10.0.0.2"], ["aa:bb:cc:00:00:01"])
+    # The streaming cursor is a plain tuple cursor (no RealDictCursor row-dict overhead).
+    assert [kwargs for cursor_name, kwargs in log.cursor_kwargs if cursor_name == name] == [
+        {"cursor_factory": psycopg2.extensions.cursor}
+    ]
+    assert log.named == [name] and log.closed_named == [name]
+    assert set(log.fetch_sizes) == {_TEST_FETCH_ROWS}
+
+
+def test_narrow_projection_keeps_multi_interface_devices_whole_across_fetch_and_batch_boundaries(
+    monkeypatch: Any,
+) -> None:
+    dataset, candidates = _boundary_dataset()
+    tuples = dataset.joined_tuples(candidates)
+    # Fixture self-check: some fetch boundary really lands inside one device's interface group,
+    # and the 250/500 device batch boundaries sit on multi-interface devices.
+    assert [i for i in range(_TEST_FETCH_ROWS, len(tuples), _TEST_FETCH_ROWS) if tuples[i][0] == tuples[i - 1][0]]
+    assert all(len(dataset.interfaces_for(device_id)) > 1 for device_id in (250, 500))
+    assert any(not dataset.interfaces_for(device_id) for device_id in candidates)
+    # fail_interfaces proves the joined path performs no separate hydration read at all.
+    repo, log = _joined_repo(dataset, candidates, monkeypatch, fail_interfaces=True)
+
+    batches = list(_narrow(repo))
+
+    assert [len(rows) for rows, _interfaces in batches] == [250, 250, 20]
+    assert _project(batches) == dataset.expected_batches(candidates)
+    ids = [row["id"] for rows, _interfaces in batches for row in rows]
+    assert ids == candidates and len(ids) == len(set(ids))
+    for rows, interfaces in batches:
+        assert list(interfaces) == [row["id"] for row in rows]  # every device keyed, no-interface -> []
+        assert all(set(row) == set(_DEVICE_FIELDS) for row in rows)
+        for items in interfaces.values():
+            assert [item["id"] for item in items] == sorted(item["id"] for item in items)
+            assert all(set(item) == set(_INTERFACE_FIELDS) for item in items)
+    assert log.fetch_sizes and set(log.fetch_sizes) == {_TEST_FETCH_ROWS}
+    plain = [sql for name, sql, _params in log.executions if name is None]
+    assert plain == [_SET_SNAPSHOT, _STREAM_SAVEPOINT, _STREAM_RELEASE]
+    assert log.closed_named == log.named and len(log.named) == 1
+
+
+def test_narrow_projection_matches_legacy_full_row_oracle_on_same_snapshot(monkeypatch: Any) -> None:
+    dataset, candidates = _boundary_dataset()
+    repo, log = _joined_repo(dataset, candidates, monkeypatch)
+    legacy_repo, legacy_log = _joined_repo(dataset, candidates, monkeypatch)
+
+    narrow = list(_narrow(repo))
+    legacy = list(legacy_repo.iter_topology_candidate_devices(["10.0.0.1"], []))
+
+    assert any(row["unused_wide_column"] for rows, _interfaces in legacy for row in rows)
+    assert _project(narrow) == _project(legacy) == dataset.expected_batches(candidates)
+    assert all(not name or "FROM devices d WHERE" in sql for name, sql, _p in legacy_log.executions if name)
+    assert not [e for e in log.executions if "FROM network_interfaces WHERE device_id" in e[1]]
+
+
+def test_default_call_keeps_legacy_full_row_statement_and_hydration(monkeypatch: Any) -> None:
+    dataset = _JoinedDataset({1: 2, 2: 1})
+    repo, log = _joined_repo(dataset, [1, 2], monkeypatch)
+
+    batches = list(repo.iter_topology_candidate_devices(["10.0.0.1"], []))
+
+    named = [entry for entry in log.executions if entry[0] is not None]
+    assert [entry[1] for entry in named] == [_SEMIJOIN_HEAD + _IP_EXPR + _SEMIJOIN_TAIL]
+    legacy_kwargs = [kwargs for cursor_name, kwargs in log.cursor_kwargs if cursor_name]
+    assert legacy_kwargs == [{"cursor_factory": psycopg2.extras.RealDictCursor}]
+    assert _STREAM_SAVEPOINT not in [entry[1] for entry in log.executions]
+    assert batches[0][0][0]["unused_wide_column"] == "x" * 16
+    assert [interface["id"] for interface in batches[0][1][1]] == sorted(i["id"] for i in dataset.interfaces_for(1))
+
+
+def test_narrow_projection_without_usable_keys_opens_no_connection_or_statement(monkeypatch: Any) -> None:
+    repo, log = _joined_repo(_JoinedDataset({1: 1}), [1], monkeypatch)
+
+    assert list(_narrow(repo, [], [])) == []
+    assert list(_narrow(repo, [""], ["", "  "])) == []
+
+    assert log.executions == [] and log.named == [] and log.cursor_kwargs == []
+
+
+def test_narrow_projection_early_close_closes_named_cursor_without_reading_ahead(monkeypatch: Any) -> None:
+    dataset, candidates = _boundary_dataset()
+    repo, log = _joined_repo(dataset, candidates, monkeypatch)
+    iterator = _narrow(repo)
+
+    first_rows, _interfaces = next(iterator)
+    assert len(first_rows) == 250
+    assert log.closed_named == []
+    iterator.close()
+
+    assert log.closed_named == log.named and len(log.named) == 1
+    needed_rows = dataset.row_count(candidates[:250]) + 1  # group 250 closes on device 251's first row
+    assert log.joined_fetches == -(-needed_rows // _TEST_FETCH_ROWS)
+
+
+def _plain_statements(log: _JoinedLog) -> list[str]:
+    return [sql for name, sql, _params in log.executions if name is None and "network_interfaces" not in sql]
+
+
+def _assert_legacy_fallback(dataset: _JoinedDataset, log: _JoinedLog, batches: Any) -> None:
+    assert _project(batches) == dataset.expected_batches(log.candidates)
+    assert _plain_statements(log) == [
+        _SET_SNAPSHOT,
+        _STREAM_SAVEPOINT,
+        _STREAM_ROLLBACK,
+        _STREAM_RELEASE,
+        "SAVEPOINT topology_interfaces",
+        "RELEASE SAVEPOINT topology_interfaces",
+    ]
+    named = [entry[1] for entry in log.executions if entry[0] is not None]
+    assert named[0].startswith("SELECT d.id, d.vendor")
+    assert named[1] == _SEMIJOIN_HEAD + _IP_EXPR + _SEMIJOIN_TAIL
+    assert len(log.named) == 2 and log.closed_named == log.named
+
+
+def test_narrow_projection_execute_failure_falls_back_in_same_snapshot_before_first_yield(monkeypatch: Any) -> None:
+    dataset = _JoinedDataset({1: 2, 2: 0, 3: 3})
+    repo, log = _joined_repo(dataset, [1, 2, 3], monkeypatch, fail_execute=True)
+
+    batches = list(_narrow(repo))
+
+    _assert_legacy_fallback(dataset, log, batches)
+    assert [e[1] for e in log.executions].count(_SET_SNAPSHOT) == 1  # same transaction, no second snapshot
+
+
+def test_narrow_projection_first_fetch_failure_falls_back_in_same_snapshot_before_first_yield(
+    monkeypatch: Any,
+) -> None:
+    dataset = _JoinedDataset({1: 2, 2: 0, 3: 3})
+    repo, log = _joined_repo(dataset, [1, 2, 3], monkeypatch, fail_fetch_at=1)
+
+    batches = list(_narrow(repo))
+
+    _assert_legacy_fallback(dataset, log, batches)
+    assert log.joined_fetches == 1
+
+
+def test_narrow_projection_midstream_failure_propagates_without_replay_or_empty_candidates(monkeypatch: Any) -> None:
+    dataset, candidates = _boundary_dataset()
+    first_yield_fetch = -(-(dataset.row_count(candidates[:250]) + 1) // _TEST_FETCH_ROWS)
+    repo, log = _joined_repo(dataset, candidates, monkeypatch, fail_fetch_at=first_yield_fetch + 1)
+    iterator = _narrow(repo)
+
+    yielded = [next(iterator)]
+    try:
+        next(iterator)
+    except RuntimeError as exc:
+        assert str(exc) == "joined fetch failed"
+    else:  # pragma: no cover - a lost tail must never look like a complete (shorter) result
+        raise AssertionError("mid-stream failure was swallowed")
+
+    # The already-yielded batch is intact and is never replayed through a fallback path.
+    assert _project(yielded) == dataset.expected_batches(candidates)[:1]
+    assert not [e for e in log.executions if e[0] is not None and e[1].startswith("SELECT d.* FROM")]
+    assert _STREAM_ROLLBACK not in [e[1] for e in log.executions]
+    assert log.closed_named == log.named and len(log.named) == 1
 
 
 def test_live_mac_page_pushes_selected_mac_predicate_before_count_and_keeps_original_id() -> None:

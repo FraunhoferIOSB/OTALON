@@ -2835,8 +2835,163 @@ class PostgresRepository:
                     interfaces = self._topology_interfaces_for_batch(cur, device_ids)
                     yield rows, interfaces
 
+    #: Tuple rows fetched per round trip by the opt-in narrow joined candidate stream.
+    _TOPOLOGY_JOINED_FETCH_ROWS = 1000
+
+    #: Device columns the topology projection reads (see ``TopologyService._project_topology_device``).
+    _TOPOLOGY_NARROW_DEVICE_COLUMNS = ("id", "vendor", "device_family", "device_type", "device_role", "description")
+
+    #: Interface columns, identical to :meth:`_topology_interfaces_for_batch` (``device_id`` comes from ``d.id``).
+    _TOPOLOGY_INTERFACE_KEYS = (
+        "id",
+        "device_id",
+        "mac_address",
+        "ipv4_address",
+        "ipv6_address",
+        "subnet",
+        "last_scan_at",
+        "notes",
+        "source",
+    )
+
+    def _iter_topology_candidates_legacy(
+        self,
+        conn: Any,
+        cur: Any,
+        candidate_sql: str,
+        params: tuple[Any, ...],
+    ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
+        """Full-row candidate stream with per-batch savepoint interface hydration."""
+        import uuid
+
+        batch_size = 250
+        stream = conn.cursor(
+            name=f"topology_candidates_{uuid.uuid4().hex}",
+            cursor_factory=psycopg2.extras.RealDictCursor,
+        )
+        try:
+            stream.execute(candidate_sql, params)
+            while True:
+                rows = [dict(row) for row in stream.fetchmany(batch_size)]
+                if not rows:
+                    break
+                device_ids = [int(row["id"]) for row in rows if row.get("id") is not None]
+                interfaces = self._topology_interfaces_for_batch(cur, device_ids)
+                yield rows, interfaces
+        finally:
+            try:
+                stream.close()
+            except Exception as exc:  # never mask the original error or early close
+                logger.debug("Topology candidate cursor close failed: {}", exc)
+
+    def _topology_joined_batches(
+        self, stream: Any
+    ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
+        """Group ordered ``device x interface`` tuples into 250-device batches.
+
+        Rows arrive ordered by ``d.id, i.id``; a device's interface group may
+        span any number of fetches. A batch is released only when the first
+        row of the NEXT device (or end of stream) proves its last device
+        group is complete, so batches never split a device's interfaces. A
+        stream error propagates; no partial batch is ever yielded.
+        """
+        batch_size = 250
+        device_columns = self._TOPOLOGY_NARROW_DEVICE_COLUMNS
+        interface_keys = self._TOPOLOGY_INTERFACE_KEYS
+        rows: list[dict[str, Any]] = []
+        interfaces: dict[int, list[dict[str, Any]]] = {}
+        current_raw: Any = None
+        current_key: int | None = None
+        started = False
+        while True:
+            chunk = stream.fetchmany(self._TOPOLOGY_JOINED_FETCH_ROWS)
+            if not chunk:
+                break
+            for record in chunk:
+                device_raw = record[0]
+                if not started or device_raw != current_raw:
+                    if started and len(rows) >= batch_size:
+                        yield rows, interfaces
+                        rows = []
+                        interfaces = {}
+                    started = True
+                    current_raw = device_raw
+                    rows.append(dict(zip(device_columns, record[:6])))
+                    current_key = int(device_raw) if device_raw is not None else None
+                    if current_key is not None:
+                        interfaces[current_key] = []
+                interface_id = record[6]
+                if interface_id is not None and current_key is not None:
+                    interfaces[current_key].append(dict(zip(interface_keys, (interface_id, device_raw, *record[7:14]))))
+        if rows:
+            yield rows, interfaces
+
+    def _iter_topology_candidates_joined(
+        self,
+        conn: Any,
+        cur: Any,
+        joined_sql: str,
+        legacy_sql: str,
+        params: tuple[Any, ...],
+    ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
+        """Narrow tuple-cursor candidate stream with a pre-first-yield legacy fallback.
+
+        A statement or fetch failure while the FIRST batch is assembled rolls
+        back a savepoint in the same repeatable-read snapshot and re-runs the
+        full-row legacy stream, so nothing has been yielded yet and nothing is
+        replayed. After the first batch is released, failures propagate to the
+        caller unchanged: a lost tail is never treated as empty or complete.
+        """
+        import uuid
+
+        stream = conn.cursor(
+            name=f"topology_candidates_{uuid.uuid4().hex}",
+            cursor_factory=psycopg2.extensions.cursor,
+        )
+        first: Optional[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]] = None
+        batches: Optional[Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]] = None
+        recovered = False
+        try:
+            cur.execute("SAVEPOINT topology_candidate_stream")
+            try:
+                stream.execute(joined_sql, params)
+                batches = self._topology_joined_batches(stream)
+                first = next(batches, None)
+            except Exception as exc:
+                logger.warning("Topology joined candidate stream failed before first batch (falling back): {}", exc)
+                recovered = True
+                try:
+                    # Close first: after a server-side error the transaction is in error state
+                    # (psycopg2 then skips CLOSE); after a client-side error CLOSE is valid.
+                    stream.close()
+                except Exception as close_exc:
+                    logger.debug("Topology joined cursor close failed: {}", close_exc)
+                cur.execute("ROLLBACK TO SAVEPOINT topology_candidate_stream")
+            cur.execute("RELEASE SAVEPOINT topology_candidate_stream")
+            if recovered:
+                yield from self._iter_topology_candidates_legacy(conn, cur, legacy_sql, params)
+                return
+            if first is None:
+                return
+            yield first
+            first = None
+            assert batches is not None
+            yield from batches
+        finally:
+            if batches is not None:
+                batches.close()
+            if not recovered:  # the failed cursor was already closed and rolled back above
+                try:
+                    stream.close()
+                except Exception as exc:  # never mask the original error or early close
+                    logger.debug("Topology candidate cursor close failed: {}", exc)
+
     def iter_topology_candidate_devices(
-        self, ips: Sequence[str], macs: Sequence[str]
+        self,
+        ips: Sequence[str],
+        macs: Sequence[str],
+        *,
+        narrow_projection: bool = False,
     ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
         """Stream devices matching endpoint IP/MAC keys, retaining only bounded row batches.
 
@@ -2849,9 +3004,17 @@ class PostgresRepository:
         unique server-side cursor in batches of 250 inside the repeatable-read
         read-only snapshot, while interface batches use a separate ordinary
         cursor (savepoint recovery unchanged).
-        """
-        import uuid
 
+        With ``narrow_projection=True`` (opt-in; default behaviour and yielded
+        shape are unchanged) the stream is one tuple cursor over
+        ``d.id, vendor, device_family, device_type, device_role, description``
+        LEFT JOINed to ALL interfaces of the same candidate devices, ordered
+        ``d.id, i.id`` and regrouped into the same 250-device batches. Device
+        dicts then carry only those six columns; interface dicts carry the
+        same nine columns as the hydrated path. A failure before the first
+        batch is yielded falls back, inside the same snapshot, to the full-row
+        path above; later failures propagate.
+        """
         ip_keys = sorted({str(value) for value in ips if str(value)})
         mac_keys = sorted(
             {str(value or "").strip().lower().replace("-", ":") for value in macs if str(value or "").strip()}
@@ -2873,35 +3036,30 @@ class PostgresRepository:
                 "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = ANY(%s::text[])"
             )
             params.append(mac_keys)
+        membership = " OR ".join(predicates)
         candidate_sql = (
             "SELECT d.* FROM devices d WHERE d.id IN ("
-            "SELECT ni.device_id FROM network_interfaces ni WHERE "
-            + " OR ".join(predicates)
-            + ") ORDER BY d.id ASC"
+            "SELECT ni.device_id FROM network_interfaces ni WHERE " + membership + ") ORDER BY d.id ASC"
+        )
+        joined_sql = (
+            "SELECT d.id, d.vendor, d.device_family, d.device_type, d.device_role, d.description, "
+            "i.id AS interface_id, i.mac_address, i.ipv4_address, i.ipv6_address, i.subnet, "
+            "i.last_scan_at, i.notes, i.source "
+            "FROM devices d LEFT JOIN network_interfaces i ON i.device_id = d.id "
+            "WHERE d.id IN (SELECT ni.device_id FROM network_interfaces ni WHERE "
+            + membership
+            + ") ORDER BY d.id ASC, i.id ASC"
         )
 
-        batch_size = 250
         with self._topology_connection() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                stream = conn.cursor(
-                    name=f"topology_candidates_{uuid.uuid4().hex}",
-                    cursor_factory=psycopg2.extras.RealDictCursor,
-                )
-                try:
-                    stream.execute(candidate_sql, tuple(params))
-                    while True:
-                        rows = [dict(row) for row in stream.fetchmany(batch_size)]
-                        if not rows:
-                            break
-                        device_ids = [int(row["id"]) for row in rows if row.get("id") is not None]
-                        interfaces = self._topology_interfaces_for_batch(cur, device_ids)
-                        yield rows, interfaces
-                finally:
-                    try:
-                        stream.close()
-                    except Exception as exc:  # never mask the original error or early close
-                        logger.debug("Topology candidate cursor close failed: {}", exc)
+                if narrow_projection:
+                    yield from self._iter_topology_candidates_joined(
+                        conn, cur, joined_sql, candidate_sql, tuple(params)
+                    )
+                else:
+                    yield from self._iter_topology_candidates_legacy(conn, cur, candidate_sql, tuple(params))
 
     def query_device_topology_view(self, device_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
         """Read aggregated active vulnerabilities per device from the view.

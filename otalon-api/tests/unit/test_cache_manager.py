@@ -198,7 +198,7 @@ class TestTopologyCaching:
         mock_settings,
     ) -> None:
         """Two ``get_topology`` calls with identical args use the cache."""
-        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args: iter(())
+        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args, narrow_projection=False: iter(())
         mock_postgres_repo.iter_topology_inventory_batches.side_effect = lambda: iter(())
         mock_postgres_repo.query_anomaly_groups.return_value = []
         mock_influx_repo.list_ids_between.return_value = []
@@ -234,7 +234,7 @@ class TestTopologyCaching:
         mock_settings,
     ) -> None:
         """Cache key includes ``node_limit`` so different limits miss."""
-        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args: iter(())
+        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args, narrow_projection=False: iter(())
         mock_postgres_repo.iter_topology_inventory_batches.side_effect = lambda: iter(())
         mock_postgres_repo.query_anomaly_groups.return_value = []
         mock_influx_repo.list_ids_between.return_value = []
@@ -264,7 +264,7 @@ class TestTopologyCaching:
         mock_settings,
     ) -> None:
         """When no CacheManager is supplied, the topology service stays uncached."""
-        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args: iter(())
+        mock_postgres_repo.iter_topology_candidate_devices.side_effect = lambda *_args, narrow_projection=False: iter(())
         mock_postgres_repo.iter_topology_inventory_batches.side_effect = lambda: iter(())
         mock_postgres_repo.query_anomaly_groups.return_value = []
         mock_influx_repo.list_ids_between.return_value = []

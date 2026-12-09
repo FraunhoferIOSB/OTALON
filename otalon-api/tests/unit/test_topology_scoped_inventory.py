@@ -38,7 +38,7 @@ def test_graph_resolves_only_endpoint_candidates_and_uses_numeric_winners(monkey
             self.candidate_keys = None
             self.unscoped_called = False
 
-        def iter_topology_candidate_devices(self, ips, macs):
+        def iter_topology_candidate_devices(self, ips, macs, *, narrow_projection=False):
             self.candidate_keys = (set(ips), set(macs))
             rows = [
                 _projected_row(1, "first ip winner"),
@@ -89,7 +89,7 @@ def test_empty_uci_fallback_keeps_python_label_ties_and_counts(monkeypatch):
     ]
 
     class InventoryRepository:
-        def iter_topology_candidate_devices(self, _ips, _macs):
+        def iter_topology_candidate_devices(self, _ips, _macs, *, narrow_projection=False):
             return iter(())
 
         def iter_topology_inventory_batches(self):
@@ -106,7 +106,7 @@ def test_all_unresolved_fallback_clips_edges_and_honors_visibility(monkeypatch):
     rows = [_projected_row(1, "ALPHA"), _projected_row(2, "alpha"), _projected_row(3, "Zulu")]
 
     class InventoryRepository:
-        def iter_topology_candidate_devices(self, _ips, _macs):
+        def iter_topology_candidate_devices(self, _ips, _macs, *, narrow_projection=False):
             return iter(())
 
         def iter_topology_inventory_batches(self):
@@ -129,7 +129,7 @@ def test_all_unresolved_fallback_clips_edges_and_honors_visibility(monkeypatch):
 
 def test_empty_inventory_fallback_returns_empty_graph(monkeypatch):
     class EmptyRepository:
-        def iter_topology_candidate_devices(self, _ips, _macs):
+        def iter_topology_candidate_devices(self, _ips, _macs, *, narrow_projection=False):
             return iter(())
 
         def iter_topology_inventory_batches(self):
@@ -145,7 +145,7 @@ def test_device_failure_preserves_unresolved_graph_and_interface_failure_keeps_d
     uci = _uci("00:00:00:00:00:01", "00:00:00:00:00:02", "192.0.2.20", "198.51.100.20")
 
     class FailedRepository:
-        def iter_topology_candidate_devices(self, _ips, _macs):
+        def iter_topology_candidate_devices(self, _ips, _macs, *, narrow_projection=False):
             yield [_projected_row(9, "Partial candidate")], {9: []}
             raise RuntimeError("device query unavailable")
 
@@ -163,7 +163,7 @@ def test_device_failure_preserves_unresolved_graph_and_interface_failure_keeps_d
     class InterfaceFailureRepository:
         interface_query_attempted = False
 
-        def iter_topology_candidate_devices(self, _ips, _macs):
+        def iter_topology_candidate_devices(self, _ips, _macs, *, narrow_projection=False):
             return iter(())
 
         def iter_topology_inventory_batches(self):
@@ -185,7 +185,7 @@ def test_midstream_fallback_failure_discards_partial_inventory(monkeypatch):
     uci = _uci("00:00:00:00:00:01", "00:00:00:00:00:02", "192.0.2.30", "198.51.100.30")
 
     class FailingInventoryRepository:
-        def iter_topology_candidate_devices(self, _ips, _macs):
+        def iter_topology_candidate_devices(self, _ips, _macs, *, narrow_projection=False):
             return iter(())
 
         def iter_topology_inventory_batches(self):

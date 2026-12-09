@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -318,3 +319,195 @@ def test_candidate_index_avoids_full_cartesian_matcher_calls(monkeypatch: pytest
     )
     # Retained loop short-circuits, so <100000 alone would also pass before the fix.
     assert calls <= 50
+
+
+def test_build_graph_projects_only_visible_resolved_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2024, 1, 1)
+    stop = start + timedelta(hours=1)
+
+    def station_mac(station_id: int) -> str:
+        return f"02:00:00:00:00:{station_id:02x}"
+
+    rows: list[dict[str, object]] = []
+    interfaces_by_id: dict[int, list[dict[str, str]]] = {}
+    for station_id in range(1, 10):
+        first_ip = f"192.168.1.{station_id}"
+        second_ip = "192.168.1.99" if station_id in (1, 9) else f"10.0.1.{station_id}"
+        rows.append(
+            {
+                "id": station_id,
+                "vendor": "Acme",
+                "device_family": "Peer",
+                "device_type": "",
+                "device_role": "",
+                "description": f"station-{station_id}",
+            }
+        )
+        interfaces_by_id[station_id] = [
+            {"mac_address": station_mac(station_id), "ipv4_address": first_ip},
+            {"mac_address": f"02:00:00:01:00:{station_id:02x}", "ipv4_address": second_ip},
+        ]
+
+    class CandidateRepo:
+        def iter_topology_candidate_devices(
+            self,
+            _ips: list[str],
+            _macs: list[str],
+            narrow_projection: bool | None = None,
+        ):
+            # Both repository projection modes expose the same ordinary rows.
+            _ = narrow_projection
+            yield rows, interfaces_by_id
+
+    def traffic_uci(
+        source_id: int,
+        target_id: int,
+        source_ip: str,
+        target_ip: str,
+        source_port: str,
+        target_port: str,
+        protocol: str,
+        source_mac: str | None = None,
+    ) -> str:
+        return _uci(
+            [
+                source_mac or station_mac(source_id),
+                station_mac(target_id),
+                "0",
+                "6",
+                source_ip,
+                target_ip,
+                source_port,
+                target_port,
+                protocol,
+            ]
+        )
+
+    first_uci = traffic_uci(1, 2, "192.168.1.1", "192.168.1.2", "1000", "443", "TCP")
+    shared_observed_mac = "aa:bb:cc:dd:ee:ff"
+    alarm_uci = traffic_uci(
+        9,
+        2,
+        "192.168.1.99",
+        "192.168.1.2",
+        "8443",
+        "502",
+        "PROTO/TAIL",
+        source_mac=shared_observed_mac,
+    )
+    second_alarm_edge_uci = traffic_uci(
+        9,
+        2,
+        "192.168.1.99",
+        "192.168.1.2",
+        "8444",
+        "502",
+        "PROTO/TAIL",
+        source_mac=shared_observed_mac,
+    )
+    other_ucis = [
+        traffic_uci(3, 4, "192.168.1.3", "192.168.1.4", "3000", "80", "TCP"),
+        traffic_uci(5, 6, "192.168.1.5", "192.168.1.6", "5000", "80", "UDP"),
+        traffic_uci(7, 8, "192.168.1.7", "192.168.1.8", "7000", "80", "TCP"),
+    ]
+    ucis = [first_uci, alarm_uci, alarm_uci, second_alarm_edge_uci, *other_ucis]
+    alarm_pattern = _uci(
+        [
+            shared_observed_mac,
+            station_mac(2),
+            "0",
+            "6",
+            "192.168.1.99",
+            "192.168.1.2",
+            "*",
+            "*",
+            "PROTO/TAIL",
+        ]
+    )
+
+    service = TopologyService.__new__(TopologyService)
+    service._pg = CandidateRepo()
+    monkeypatch.setattr(service, "_list_ucis_between", lambda _start, _stop: ucis)
+    monkeypatch.setattr(service, "_load_anomaly_sets", lambda _start, _stop: ({}, [alarm_pattern]))
+
+    project = TopologyService._project_topology_device
+    projected_ids: list[str] = []
+
+    def counting_projection(row: dict[str, object], interfaces: list[dict[str, object]]):
+        projected_ids.append(str(row["id"]))
+        return project(row, interfaces)
+
+    monkeypatch.setattr(TopologyService, "_project_topology_device", staticmethod(counting_projection))
+
+    graph = service.build_graph(start, stop, node_limit=3)
+
+    def expected_node(station_id: int, ips: list[str], is_anomaly: bool) -> dict[str, object]:
+        return {
+            "id": str(station_id),
+            "label": "Peer",
+            "type": topology_service.DEVICE_TYPE_OTHER,
+            "isAnomaly": is_anomaly,
+            "meta": {
+                "name": "Peer",
+                "alias": "Acme",
+                "device_type_name": "",
+                "device_role": "",
+                "description": f"station-{station_id}",
+                "vendor": "Acme",
+                "mac": station_mac(station_id),
+                "ip4": ips,
+            },
+        }
+
+    assert graph["nodes"] == [
+        expected_node(2, ["192.168.1.2", "10.0.1.2"], True),
+        expected_node(9, ["192.168.1.9", "192.168.1.99"], True),
+        expected_node(1, ["192.168.1.1", "192.168.1.99"], False),
+    ]
+    assert graph["edges"] == [
+        {
+            "id": "1-2",
+            "source": "1",
+            "target": "2",
+            "label": "",
+            "isAnomaly": False,
+            "meta": {
+                "ucis": [first_uci],
+                "protocols": ["TCP"],
+                "src_ports": ["1000"],
+                "dst_ports": ["443"],
+                "wildcard": _uci(
+                    [
+                        station_mac(1),
+                        station_mac(2),
+                        "0",
+                        "6",
+                        "192.168.1.1",
+                        "192.168.1.2",
+                        "*",
+                        "*",
+                        "TCP",
+                    ]
+                ),
+            },
+        },
+        {
+            "id": "9-2",
+            "source": "9",
+            "target": "2",
+            "label": "",
+            "isAnomaly": True,
+            "meta": {
+                "ucis": [alarm_uci, second_alarm_edge_uci],
+                "protocols": ["PROTO/TAIL"],
+                "src_ports": ["8443", "8444"],
+                "dst_ports": ["502"],
+                "wildcard": alarm_pattern,
+            },
+        },
+    ]
+    assert graph["meta"] == {"node_count": 3, "edge_count": 2, "truncated": True}
+
+    # Candidate 1 remains eligible through its unique address, while shared
+    # address ownership resolves to station 9, the highest station ID.
+    assert sorted(projected_ids) == ["1", "2", "9"]

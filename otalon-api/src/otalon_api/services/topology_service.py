@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import ast
 import bisect
+import heapq
 import ipaddress
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, Sequence, cast
 
@@ -40,6 +42,14 @@ from otalon_api.settings import Settings
 from otalon_api.utils import run_in_thread
 
 UNRESOLVED_ID_PREFIX = "unresolved:"
+
+# Upper bound for the short-lived per-build endpoint lookup used while mapping
+# UCIs to edges. Entries beyond the bound are simply recomputed.
+_ENDPOINT_LOOKUP_LIMIT = 8192
+
+# Shape of one retained resolved candidate in the deferred (optimized) path:
+# ``(device_row, interfaces, ipv4_addresses_in_order, normalized_primary_mac)``.
+_DeferredCandidate = tuple[dict[str, Any], list[dict[str, Any]], list[str], str]
 
 # PROFINET real-time families that ride directly on Ethernet (L2) with no
 # IPv4/IPv6 header — PROFINET RT cyclic IO data, the PTCP clock-sync frames,
@@ -212,6 +222,114 @@ def _is_intended_device(device: dict[str, Any]) -> bool:
     return False
 
 
+def _station_endpoint_keys(interfaces: Sequence[dict[str, Any]]) -> tuple[list[str], str]:
+    """Return ordered IPv4 strings and the normalized primary MAC of a station.
+
+    Mirrors the interface scan of :meth:`TopologyService._project_topology_device`
+    without building any payload: every truthy IPv4 is kept in interface order
+    and the primary MAC is the first truthy ``mac_address`` normalized once.
+    """
+    ips: list[str] = []
+    mac = ""
+    for iface in interfaces:
+        ip4 = iface.get("ipv4_address")
+        if ip4:
+            ips.append(str(ip4))
+        if not mac and iface.get("mac_address"):
+            mac = _normalize_mac(str(iface["mac_address"]))
+    return ips, mac
+
+
+def _deferred_candidate_label(candidate: _DeferredCandidate) -> str:
+    """Compute the node label ``_project_topology_device`` would produce."""
+    row, _interfaces, ips, mac = candidate
+    vendor = str(row.get("vendor", "") or "").strip()
+    family = str(row.get("device_family", "") or "").strip()
+    dtype_name = str(row.get("device_type", "") or "").strip()
+    display_name = family or dtype_name or vendor
+    alias = vendor if family else ""
+    return _node_label(display_name, alias, dtype_name, ips[0] if ips else "", mac)
+
+
+def _build_uci_anomaly_matcher(edge_patterns: Sequence[str] | None) -> Callable[[str], bool]:
+    """Build a predicate telling whether a UCI matches any alarm pattern.
+
+    Identical alarm patterns have the same predicate, so each is evaluated
+    once. Patterns are anchored on their least frequent non-wildcard field so
+    each UCI is only compared against plausible candidates; short or fully
+    wildcarded patterns stay on the compatibility path. The result is the same
+    as testing every pattern with :func:`match_uci_pattern`.
+    """
+    unique_patterns = tuple(dict.fromkeys(edge_patterns or []))
+    if not unique_patterns:
+        return lambda _uci: False
+
+    pattern_fields: list[tuple[str, ...]] = []
+    field_frequency: dict[tuple[int, str], int] = {}
+    fallback_pattern_indexes: list[int] = []
+    fallback_pattern_index_set: set[int] = set()
+
+    def raw_fields(value: str) -> tuple[str, ...]:
+        fields = value.split("/", 8)
+        fields.extend([""] * (9 - len(fields)))
+        return tuple(fields)
+
+    for pattern_index, pattern in enumerate(unique_patterns):
+        pattern_text = str(pattern)
+        fields = raw_fields(pattern_text)
+        pattern_fields.append(fields)
+
+        # Short patterns are accepted by the shared padded parser, but
+        # keep them on the compatibility path rather than indexing them.
+        if len(pattern_text.split("/", 8)) < 9:
+            fallback_pattern_indexes.append(pattern_index)
+            fallback_pattern_index_set.add(pattern_index)
+            continue
+
+        for field_index, value in enumerate(fields):
+            if value != "*":
+                key = (field_index, value)
+                field_frequency[key] = field_frequency.get(key, 0) + 1
+
+    anchor_buckets: dict[tuple[int, str], list[int]] = {}
+    for pattern_index, fields in enumerate(pattern_fields):
+        if pattern_index in fallback_pattern_index_set:
+            continue
+        anchors = [
+            (field_frequency[(field_index, value)], field_index, value)
+            for field_index, value in enumerate(fields)
+            if value != "*"
+        ]
+        if not anchors:
+            fallback_pattern_indexes.append(pattern_index)
+            fallback_pattern_index_set.add(pattern_index)
+            continue
+        _frequency, field_index, value = min(anchors)
+        anchor_buckets.setdefault((field_index, value), []).append(pattern_index)
+
+    def matches(uci_text: str) -> bool:
+        uci_fields = raw_fields(uci_text)
+        candidates = list(fallback_pattern_indexes)
+        for field_index, value in enumerate(uci_fields):
+            candidates.extend(anchor_buckets.get((field_index, value), ()))
+        for pattern_index in sorted(candidates):
+            if match_uci_pattern(str(unique_patterns[pattern_index]), uci_text):
+                return True
+        return False
+
+    return matches
+
+
+def _close_iterator(iterator: Any) -> None:
+    """Close a generator-style iterator if it supports closing."""
+    close = getattr(iterator, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exc:  # pragma: no cover - defensive cleanup
+            logger.warning("Topology candidate iterator close failed: {}", exc)
+
+
 class TopologyService:
     """Service for network topology graph construction and queries.
 
@@ -369,13 +487,255 @@ class TopologyService:
 
     @staticmethod
     def _topology_endpoint_keys(ucis: Sequence[str]) -> tuple[set[str], set[str]]:
+        """Collect the stripped IPv4 and normalized MAC endpoint keys of *ucis*.
+
+        Only the first six UCI fields (``src_mac/dst_mac/vlan/ip_proto/src_ip/
+        dst_ip``) matter, so the string is split at most six times and padded
+        like the shared parser pads short inputs. Each MAC is normalized once.
+        """
         ips: set[str] = set()
         macs: set[str] = set()
         for uci in ucis or []:
-            src_mac, dst_mac, _vlan, _ip_proto, src_ip, dst_ip, *_rest = parse_uci(str(uci))
-            ips.update(str(value or "").strip() for value in (src_ip, dst_ip) if str(value or "").strip())
-            macs.update(_normalize_mac(value) for value in (src_mac, dst_mac) if _normalize_mac(value))
+            parts = str(uci).split("/", 6)
+            if len(parts) < 6:
+                parts.extend([""] * (6 - len(parts)))
+            for raw_mac in (parts[0], parts[1]):
+                mac = _normalize_mac(raw_mac)
+                if mac:
+                    macs.add(mac)
+            for raw_ip in (parts[4], parts[5]):
+                ip = raw_ip.strip()
+                if ip:
+                    ips.add(ip)
         return ips, macs
+
+    def _load_topology_candidates_deferred(
+        self, ips: set[str], macs: set[str]
+    ) -> tuple[dict[int, _DeferredCandidate], dict[str, int], dict[str, int], bool]:
+        """Resolve endpoint candidates without building node payloads.
+
+        Uses the same ownership rules as :meth:`_load_topology_candidates`
+        (highest station ID owns each active IP / primary MAC, obsolete
+        candidates are evicted) but retains only ``(row, interfaces, ips,
+        primary_mac)`` for current owners. Payloads are materialized later for
+        visible nodes only.
+
+        The repository is asked for the narrow projection. Any failure,
+        including one raised mid-stream, discards every partial index and
+        reports ``candidate_failed=True`` so the caller emits its existing
+        unresolved-only degraded graph. No partial result is combined with a
+        fallback and no retry is made here.
+
+        Returns:
+            ``(candidates_by_sid, ip_index, mac_index, candidate_failed)``.
+        """
+        candidates: dict[int, _DeferredCandidate] = {}
+        ip_index: dict[str, int] = {}
+        mac_index: dict[str, int] = {}
+        owned_keys: dict[int, int] = {}
+
+        def claim(index: dict[str, int], key: str, sid: int) -> None:
+            previous = index.get(key)
+            if previous is not None:
+                remaining = owned_keys.get(previous, 0) - 1
+                if remaining > 0:
+                    owned_keys[previous] = remaining
+                else:
+                    owned_keys.pop(previous, None)
+                    candidates.pop(previous, None)
+            index[key] = sid
+            owned_keys[sid] = owned_keys.get(sid, 0) + 1
+
+        batches: Any = None
+        try:
+            batches = self._pg.iter_topology_candidate_devices(sorted(ips), sorted(macs), narrow_projection=True)
+            for rows, interfaces_by_id in batches:
+                for row in rows:
+                    sid_raw = row.get("id")
+                    if sid_raw is None:
+                        continue
+                    try:
+                        sid = int(sid_raw)
+                    except (ValueError, TypeError):
+                        continue
+                    interfaces = interfaces_by_id.get(sid, [])
+                    station_ips, primary_mac = _station_endpoint_keys(interfaces)
+                    for ip in station_ips:
+                        if ip in ips and sid > ip_index.get(ip, -1):
+                            claim(ip_index, ip, sid)
+                    if primary_mac in macs and sid > mac_index.get(primary_mac, -1):
+                        claim(mac_index, primary_mac, sid)
+                    if owned_keys.get(sid, 0) > 0:
+                        candidates[sid] = (row, interfaces, station_ips, primary_mac)
+        except Exception as exc:
+            logger.error("Topology candidate stream failed; using empty indexes: {}", exc)
+            return {}, {}, {}, True
+        finally:
+            if batches is not None:
+                _close_iterator(batches)
+        return candidates, ip_index, mac_index, False
+
+    @staticmethod
+    def _map_ucis_to_compact_edges(
+        ucis: Sequence[str],
+        ip_index: dict[str, int],
+        mac_index: dict[str, int],
+    ) -> tuple[dict[str, tuple[str, Any, Any]], dict[tuple[str, str], set[str]]]:
+        """Map UCIs to compact edges and unresolved placeholders.
+
+        Resolution matches :meth:`_map_ucis_to_edges` (IP before fallback MAC,
+        placeholder metadata from the first occurrence). Edges retain only the
+        original UCI membership; protocols and ports are derived later for the
+        visible edges. Placeholders are ``(label, raw_mac, raw_ip)`` tuples.
+        """
+        unresolved: dict[str, tuple[str, Any, Any]] = {}
+        edges: dict[tuple[str, str], set[str]] = {}
+        # Short-lived, bounded lookup of already resolved (ip, mac) endpoints.
+        # A placeholder is always registered when its entry is created.
+        lookup: dict[tuple[Any, Any], str] = {}
+
+        def resolve(ip: Any, mac: Any) -> str:
+            cache_key = (ip, mac)
+            known = lookup.get(cache_key)
+            if known is not None:
+                return known
+            sid = ip_index.get(str(ip).strip())
+            if sid is None:
+                sid = mac_index.get(_normalize_mac(mac))
+            if sid is None:
+                key = str(ip or mac or "").strip()
+                node_id = _make_unresolved_id(key if key else "other")
+                if node_id not in unresolved:
+                    unresolved[node_id] = (key if key else DEVICE_TYPE_OTHER, mac, ip)
+            else:
+                node_id = str(sid)
+            if len(lookup) < _ENDPOINT_LOOKUP_LIMIT:
+                lookup[cache_key] = node_id
+            return node_id
+
+        for u in ucis or []:
+            text = str(u)
+            sm, dm, _vlan, _ip_proto, sip, dip, _sport, _dport, _prot = parse_uci(text)
+            src_id = resolve(sip, sm)
+            dst_id = resolve(dip, dm)
+            key = (src_id, dst_id)
+            members = edges.get(key)
+            if members is None:
+                members = set()
+                edges[key] = members
+            members.add(text)
+
+        return unresolved, edges
+
+    @staticmethod
+    def _mark_compact_anomalies(
+        edges: dict[tuple[str, str], set[str]],
+        edge_patterns: list[str],
+    ) -> tuple[set[tuple[str, str]], set[str]]:
+        """Find anomalous edges across ALL edges and their endpoint IDs."""
+        matches_alarm = _build_uci_anomaly_matcher(edge_patterns)
+        anomalous_edges: set[tuple[str, str]] = set()
+        anomalous_endpoints: set[str] = set()
+        for key, members in edges.items():
+            for uci_text in members:
+                if matches_alarm(uci_text):
+                    anomalous_edges.add(key)
+                    anomalous_endpoints.add(str(key[0]))
+                    anomalous_endpoints.add(str(key[1]))
+                    break
+        return anomalous_edges, anomalous_endpoints
+
+    def _select_deferred_nodes(
+        self,
+        candidates: dict[int, _DeferredCandidate],
+        used_ids: set[str],
+        unresolved: dict[str, tuple[str, Any, Any]],
+        anomalous_endpoints: set[str],
+        node_anoms: dict[int, bool],
+        node_limit: int,
+        show_unresolved: bool,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Pick the stable visible nodes and materialize only those payloads.
+
+        The order is anomalous first, then case-insensitive label, then
+        resolved station order (numeric ID) followed by unresolved discovery
+        order -- the same result as a stable sort of the fully built list.
+        """
+        entries: list[tuple[tuple[int, str, int, int], str, Any]] = []
+        for sid in sorted(candidates):
+            if str(sid) not in used_ids:
+                continue
+            candidate = candidates[sid]
+            anomalous = bool(node_anoms.get(sid, False) or str(sid) in anomalous_endpoints)
+            key = (0 if anomalous else 1, _deferred_candidate_label(candidate).lower(), 0, sid)
+            entries.append((key, "resolved", (sid, candidate, anomalous)))
+        if show_unresolved:
+            for order, (node_id, (label, mac, ip)) in enumerate(unresolved.items()):
+                anomalous = node_id in anomalous_endpoints
+                key = (0 if anomalous else 1, label.lower(), 1, order)
+                entries.append((key, "unresolved", (node_id, label, mac, ip, anomalous)))
+
+        total = len(entries)
+        truncated = total > node_limit
+        if node_limit < 0:
+            selected = sorted(entries, key=lambda item: item[0])[:node_limit]
+        elif node_limit < total:
+            selected = heapq.nsmallest(node_limit, entries, key=lambda item: item[0])
+        else:
+            selected = sorted(entries, key=lambda item: item[0])
+
+        nodes: list[dict[str, Any]] = []
+        for _key, kind, ref in selected:
+            if kind == "resolved":
+                sid, (row, interfaces, _ips, _mac), anomalous = ref
+                projected = self._project_topology_device(row, interfaces)
+                if projected is None:  # pragma: no cover - IDs were validated on load
+                    continue
+                payload = projected[1]
+                nodes.append(
+                    {
+                        "id": payload["id"],
+                        "label": payload["label"],
+                        "type": payload.get("type", DEVICE_TYPE_OTHER),
+                        "isAnomaly": anomalous,
+                        "meta": dict(payload.get("meta", {})),
+                    }
+                )
+            else:
+                node_id, label, mac, ip, anomalous = ref
+                nodes.append(
+                    {
+                        "id": node_id,
+                        "label": label,
+                        "type": DEVICE_TYPE_OTHER,
+                        "isAnomaly": anomalous,
+                        "meta": {"mac": mac, "ip": ip},
+                    }
+                )
+        return nodes, truncated
+
+    @staticmethod
+    def _compact_edge_meta(members: Sequence[str] | set[str]) -> dict[str, Any]:
+        """Derive final edge metadata from the retained original UCI texts."""
+        ucis_list = sorted(members)
+        protocols: set[str] = set()
+        src_ports: set[str] = set()
+        dst_ports: set[str] = set()
+        for text in ucis_list:
+            _sm, _dm, _vlan, _ip_proto, _sip, _dip, sport, dport, prot = parse_uci(text)
+            if prot:
+                protocols.add(str(prot))
+            if sport:
+                src_ports.add(str(sport))
+            if dport:
+                dst_ports.add(str(dport))
+        return {
+            "ucis": ucis_list,
+            "protocols": sorted(protocols),
+            "src_ports": sorted(src_ports),
+            "dst_ports": sorted(dst_ports),
+            "wildcard": TopologyService._build_wildcard_for_edge(ucis_list),
+        }
 
     def _load_topology_candidates(
         self, ips: set[str], macs: set[str]
@@ -660,65 +1020,13 @@ class TopologyService:
             payload["isAnomaly"] = False
 
         anomalous_endpoints: set[str] = set()
-        # Identical alarm patterns have the same predicate; evaluate each once,
-        # preserving first-occurrence order and all matching semantics.
-        unique_patterns = tuple(dict.fromkeys(edge_patterns or []))
-        pattern_fields: list[tuple[str, ...]] = []
-        field_frequency: dict[tuple[int, str], int] = {}
-        fallback_pattern_indexes: list[int] = []
-        fallback_pattern_index_set: set[int] = set()
-
-        def raw_fields(value: str) -> tuple[str, ...]:
-            fields = value.split("/", 8)
-            fields.extend([""] * (9 - len(fields)))
-            return tuple(fields)
-
-        for pattern_index, pattern in enumerate(unique_patterns):
-            pattern_text = str(pattern)
-            fields = raw_fields(pattern_text)
-            pattern_fields.append(fields)
-
-            # Short patterns are accepted by the shared padded parser, but
-            # keep them on the compatibility path rather than indexing them.
-            if len(pattern_text.split("/", 8)) < 9:
-                fallback_pattern_indexes.append(pattern_index)
-                fallback_pattern_index_set.add(pattern_index)
-                continue
-
-            for field_index, value in enumerate(fields):
-                if value != "*":
-                    key = (field_index, value)
-                    field_frequency[key] = field_frequency.get(key, 0) + 1
-
-        anchor_buckets: dict[tuple[int, str], list[int]] = {}
-        for pattern_index, fields in enumerate(pattern_fields):
-            if pattern_index in fallback_pattern_index_set:
-                continue
-            anchors = [
-                (field_frequency[(field_index, value)], field_index, value)
-                for field_index, value in enumerate(fields)
-                if value != "*"
-            ]
-            if not anchors:
-                fallback_pattern_indexes.append(pattern_index)
-                fallback_pattern_index_set.add(pattern_index)
-                continue
-            _frequency, field_index, value = min(anchors)
-            anchor_buckets.setdefault((field_index, value), []).append(pattern_index)
+        matches_alarm = _build_uci_anomaly_matcher(edge_patterns)
 
         for key, entry in edges.items():
             has = False
             for u in entry.get("ucis", []):
-                uci_text = str(u)
-                uci_fields = raw_fields(uci_text)
-                candidates = list(fallback_pattern_indexes)
-                for field_index, value in enumerate(uci_fields):
-                    candidates.extend(anchor_buckets.get((field_index, value), ()))
-                for pattern_index in sorted(candidates):
-                    if match_uci_pattern(str(unique_patterns[pattern_index]), uci_text):
-                        has = True
-                        break
-                if has:
+                if matches_alarm(str(u)):
+                    has = True
                     break
             entry["is_anomaly"] = bool(has)
             if has:
@@ -803,20 +1111,39 @@ class TopologyService:
             Dict matching the GD-10 topology structure with ``nodes``,
             ``edges``, and ``meta`` keys.
         """
+        # A failed history read is not an empty graph. Let the API report the
+        # failure and keep it out of the successful topology cache.
+        ucis = self._list_ucis_between(start, stop)
+        legacy_edges: dict[tuple[str, str], dict[str, Any]] = {}
+        legacy_unresolved: dict[str, dict[str, Any]] = {}
         try:
-            ucis = self._list_ucis_between(start, stop)
             endpoint_ips, endpoint_macs = self._topology_endpoint_keys(ucis)
-            node_map, ip_index, mac_index, candidate_failed = self._load_topology_candidates(
+            candidates, ip_index, mac_index, candidate_failed = self._load_topology_candidates_deferred(
                 endpoint_ips,
                 endpoint_macs,
             )
-            unresolved_nodes, edges = self._map_ucis_to_edges(ucis, ip_index, mac_index)
+            unresolved, compact_edges = self._map_ucis_to_compact_edges(ucis, ip_index, mac_index)
 
             if include_anomalies:
                 node_anoms, edge_patterns = self._load_anomaly_sets(start, stop)
             else:
                 node_anoms, edge_patterns = {}, []
-            self._mark_anomalies(node_map, unresolved_nodes, edges, node_anoms, edge_patterns)
+            # Anomaly propagation always covers ALL edges, before any node cap.
+            anomalous_edges, anomalous_endpoints = self._mark_compact_anomalies(compact_edges, edge_patterns)
+
+            used_ids: set[str] = set()
+            for src_id, dst_id in compact_edges:
+                if str(src_id).isdigit():
+                    used_ids.add(str(src_id))
+                if str(dst_id).isdigit():
+                    used_ids.add(str(dst_id))
+
+            if not used_ids and not candidate_failed:
+                # No endpoint resolved: the bounded inventory fallback keeps its
+                # established full-edge contract, so build the full edge dicts
+                # (every endpoint is unresolved here) for that path only.
+                # ``_load_topology_inventory_top_k`` performs the anomaly marking.
+                legacy_unresolved, legacy_edges = self._map_ucis_to_edges(ucis, ip_index, mac_index)
         except Exception as exc:
             logger.error("build_graph failed primary data retrieval: {}", exc)
             return TopologyGraph(
@@ -825,103 +1152,65 @@ class TopologyService:
                 meta=TopologyGraphMeta(node_count=0, edge_count=0),
             ).model_dump()
 
-        used_ids: set[str] = set()
-        for src_id, dst_id in edges:
-            if str(src_id).isdigit():
-                used_ids.add(str(src_id))
-            if str(dst_id).isdigit():
-                used_ids.add(str(dst_id))
-
-        if used_ids:
-            nodes = []
-            for sid in sorted(node_map, key=int):
-                if sid not in used_ids:
+        if used_ids or candidate_failed:
+            # Resolved-graph path (and the existing unresolved-only degraded
+            # graph after a candidate failure, where ``candidates`` is empty).
+            nodes, truncated = self._select_deferred_nodes(
+                candidates,
+                used_ids,
+                unresolved,
+                anomalous_endpoints,
+                node_anoms,
+                node_limit,
+                show_unresolved,
+            )
+            node_id_set = {n["id"] for n in nodes}
+            edges_out: list[dict[str, Any]] = []
+            for (src_id, dst_id), members in compact_edges.items():
+                if str(src_id) not in node_id_set or str(dst_id) not in node_id_set:
                     continue
-                payload = node_map[sid]
-                nodes.append(
+                edges_out.append(
                     {
-                        "id": payload["id"],
-                        "label": payload["label"],
-                        "type": payload.get("type", DEVICE_TYPE_OTHER),
-                        "isAnomaly": bool(payload.get("isAnomaly", False)),
-                        "meta": dict(payload.get("meta", {})),
+                        "id": f"{src_id}-{dst_id}",
+                        "source": src_id,
+                        "target": dst_id,
+                        "label": "",
+                        "isAnomaly": (src_id, dst_id) in anomalous_edges,
+                        "meta": self._compact_edge_meta(members),
                     }
                 )
-
-            if show_unresolved:
-                for _key, payload in unresolved_nodes.items():
-                    nodes.append(
-                        {
-                            "id": payload["id"],
-                            "label": payload["label"],
-                            "type": payload.get("type", DEVICE_TYPE_OTHER),
-                            "isAnomaly": bool(payload.get("isAnomaly", False)),
-                            "meta": dict(payload.get("meta", {})),
-                        }
-                    )
-            nodes = self._sort_nodes_deterministic(nodes)
-            truncated = len(nodes) > node_limit
-            if truncated:
-                nodes = nodes[:node_limit]
-        elif candidate_failed:
-            nodes = []
-            if show_unresolved:
-                nodes.extend(
-                    {
-                        "id": payload["id"],
-                        "label": payload["label"],
-                        "type": payload.get("type", DEVICE_TYPE_OTHER),
-                        "isAnomaly": bool(payload.get("isAnomaly", False)),
-                        "meta": dict(payload.get("meta", {})),
-                    }
-                    for payload in unresolved_nodes.values()
-                )
-            nodes = self._sort_nodes_deterministic(nodes)
-            truncated = len(nodes) > node_limit
-            if truncated:
-                nodes = nodes[:node_limit]
         else:
             nodes, eligible_count = self._load_topology_inventory_top_k(
-                unresolved_nodes,
-                edges,
+                legacy_unresolved,
+                legacy_edges,
                 node_anoms,
                 edge_patterns,
                 node_limit,
                 show_unresolved,
             )
             truncated = eligible_count > node_limit
-
-        if truncated:
-            visible_ids = {n["id"] for n in nodes}
-            edges = {
-                k: v for k, v in edges.items() if v.get("source") in visible_ids and v.get("target") in visible_ids
-            }
-
-        edges_out: list[dict[str, Any]] = []
-        node_id_set = {n["id"] for n in nodes}
-        for (src_id, dst_id), entry in edges.items():
-            if str(src_id) not in node_id_set or str(dst_id) not in node_id_set:
-                continue
-            eid = f"{src_id}-{dst_id}"
-            is_anom = bool(entry.get("is_anomaly", False))
-            ucis_list = sorted(entry.get("ucis", []))
-            wildcard = self._build_wildcard_for_edge(ucis_list)
-            edges_out.append(
-                {
-                    "id": eid,
-                    "source": src_id,
-                    "target": dst_id,
-                    "label": "",
-                    "isAnomaly": is_anom,
-                    "meta": {
-                        "ucis": ucis_list,
-                        "protocols": sorted(entry.get("protocols", set())),
-                        "src_ports": sorted(entry.get("src_ports", set())),
-                        "dst_ports": sorted(entry.get("dst_ports", set())),
-                        "wildcard": wildcard,
-                    },
-                }
-            )
+            node_id_set = {n["id"] for n in nodes}
+            edges_out = []
+            for (src_id, dst_id), entry in legacy_edges.items():
+                if str(src_id) not in node_id_set or str(dst_id) not in node_id_set:
+                    continue
+                ucis_list = sorted(entry.get("ucis", []))
+                edges_out.append(
+                    {
+                        "id": f"{src_id}-{dst_id}",
+                        "source": src_id,
+                        "target": dst_id,
+                        "label": "",
+                        "isAnomaly": bool(entry.get("is_anomaly", False)),
+                        "meta": {
+                            "ucis": ucis_list,
+                            "protocols": sorted(entry.get("protocols", set())),
+                            "src_ports": sorted(entry.get("src_ports", set())),
+                            "dst_ports": sorted(entry.get("dst_ports", set())),
+                            "wildcard": self._build_wildcard_for_edge(ucis_list),
+                        },
+                    }
+                )
 
         return {
             "nodes": nodes,

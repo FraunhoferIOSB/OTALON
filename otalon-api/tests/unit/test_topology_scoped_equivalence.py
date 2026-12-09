@@ -117,7 +117,7 @@ class EquivalentRepository:
     def iter_topology_inventory_batches(self):
         yield from self._inventory_batches()
 
-    def iter_topology_candidate_devices(self, ips, macs):
+    def iter_topology_candidate_devices(self, ips, macs, *, narrow_projection=False):
         if self.candidate_failure_before_rows:
             raise RuntimeError("synthetic candidate device query failure")
         if self.candidate_failure:

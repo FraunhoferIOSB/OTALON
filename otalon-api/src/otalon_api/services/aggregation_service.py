@@ -252,20 +252,25 @@ class NetcapAggregationService:
         Returns:
             Mapping of wildcard (or concrete) UCI to its member UCIs.
         """
-        groups: dict[tuple[str, str, str, str, str, str, str], list[str]] = {}
+        groups: dict[tuple[str, str, str, str, str, str, str], tuple[list[str], str, str]] = {}
         for uci_val in ucis:
-            key = base_key_without_ports(uci_val)
-            groups.setdefault(key, []).append(uci_val)
+            p = parse_uci(uci_val)
+            key = (p.src_mac, p.dst_mac, p.vlan, p.ip_proto, p.src_ip, p.dst_ip, p.protocols)
+            group = groups.get(key)
+            if group is None:
+                groups[key] = ([uci_val], p.src_port, p.dst_port)
+                continue
+            members, sp, dp = group
+            members.append(uci_val)
+            if sp != p.src_port or dp != p.dst_port:
+                groups[key] = (members, sp if sp == p.src_port else "*", dp if dp == p.dst_port else "*")
 
         result: dict[str, list[str]] = {}
-        for key, members in groups.items():
+        for key, (members, sp, dp) in groups.items():
             src_mac, dst_mac, vlan, ip_proto, src_ip, dst_ip, protocols = key
-            src_ports = {parse_uci(m).src_port for m in members}
-            dst_ports = {parse_uci(m).dst_port for m in members}
-            sp = next(iter(src_ports)) if len(src_ports) == 1 else "*"
-            dp = next(iter(dst_ports)) if len(dst_ports) == 1 else "*"
             wildcard = "/".join([src_mac, dst_mac, vlan, ip_proto, src_ip, dst_ip, sp, dp, protocols])
-            result[wildcard] = sorted(members)
+            members.sort()
+            result[wildcard] = members
         return result
 
     def resolve_and_aggregate(
