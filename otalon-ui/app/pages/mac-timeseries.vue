@@ -58,8 +58,8 @@
                 :silent-profiled-count="macSourcesStore.selectorPage?.silent_profiled_total ?? 0"
                 server-mode
                 :total-rows="macSourcesStore.selectorPage?.total ?? 0"
-                :offset="macSourcesStore.selectorQuery.offset"
-                :page-size="macSourcesStore.selectorQuery.limit"
+                :offset="macSourcesStore.selectorPage?.offset ?? 0"
+                :page-size="macSourcesStore.selectorPage?.limit ?? macSourcesStore.selectorQuery.limit"
                 :sort-by="macSourcesStore.selectorQuery.sort"
                 :descending="macSourcesStore.selectorQuery.direction === 'desc'"
                 :loading="macSourcesStore.selectorPageLoading"

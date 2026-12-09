@@ -319,7 +319,7 @@ class DashboardKpiService:
 
         logger.debug("get_kpis since={} stop={}", since_str, stop_str)
 
-        kpi_row = self._repo.query_dashboard_kpis(since=since_str)
+        kpi_row = self._repo.query_dashboard_kpis(since=since_str, stop=stop_str)
 
         groups = self._repo.query_anomaly_groups(
             module=None,

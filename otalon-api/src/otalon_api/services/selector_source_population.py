@@ -14,13 +14,13 @@ Work scopes (disclosure, not measurement):
   enumerated. ``silent_profiled_total`` still streams canonical profile IDs
   (<= 250 per batch) and, for MAC, probes the SAME eligible live relation with
   bounded ``allowed_ids`` queries (<= 250 IDs each).
-* ``global_metadata_scan``: every other request. The live relation is streamed
+ * ``global_metadata_scan``: every other request. The live relation is streamed
   in SQL pages of <= 250 IDs (multicast excluded in SQL for MAC). A first pass
   counts the filtered population; ranking passes keep a sorted buffer of at most
   250 compact rows beyond a strict full-sort-tuple anchor, repeating the scan to
   skip ``offset`` (no O(offset) memory, no all-row list, no cached ID array).
-  Protocol requests whose profile stream is non-empty also traverse the whole
-  live projection once to build the compact ``knownStacks`` vocabulary.
+   Protocol requests whose profile stream is non-empty also traverse the whole
+   normalized protocol relation once to build the compact ``knownStacks`` vocabulary.
 
 Retained compact boundaries (explicit, NOT constant memory): loaded alarm scope
 groups (first 50 or the explicit loaded set), their lowercase MAC / protocol key
@@ -367,16 +367,28 @@ class SourceSelectorPopulation:
         known: dict[str, None] = {}
         keys: set[str] = set()
         deferred: list[str] = []
-        for ids in self._live_batches(call):
-            for sid, label in zip(ids, self._resolve_labels(ids)):
-                if not _is_digits(label):
-                    known[label] = None
-                if not self._proto_row_selected(call, sid, label):
-                    continue
-                if _is_digits(label):
-                    deferred.append(sid)
-                else:
-                    keys.add(label)
+        call.influx_queries += 1
+        call.max_influx_limit = max(call.max_influx_limit, _BATCH)
+        with closing(
+            self._influx.iter_selector_protocol_ids(
+                start=call.start,
+                stop=call.stop,
+                nonzero=call.request.nonzero,
+                fields=list(call.request.fields),
+            )
+        ) as batches:
+            for ids in batches:
+                if len(ids) > _BATCH:
+                    raise ValueError("Protocol vocabulary stream exceeded the selector batch size")
+                for sid, label in zip(ids, self._resolve_labels(ids)):
+                    if not _is_digits(label):
+                        known[label] = None
+                    if not self._proto_row_selected(call, sid, label):
+                        continue
+                    if _is_digits(label):
+                        deferred.append(sid)
+                    else:
+                        keys.add(label)
         known_list = list(known)
         for sid in deferred:
             keys.add(proto_comparison_key(sid, known_list))

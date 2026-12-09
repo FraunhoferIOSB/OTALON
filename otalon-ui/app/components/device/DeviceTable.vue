@@ -194,23 +194,19 @@
 
     <template #body-cell-status="slotProps">
       <q-td :props="slotProps">
-        <q-badge v-if="slotProps.row._outsideTimeWindow" color="grey-6" class="q-px-sm" title="Not seen in the selected time window">
-          Not in window
+        <q-badge v-if="slotProps.row._trafficPresence === 'present'" color="positive" class="q-px-sm">
+          Traffic observed
         </q-badge>
-        <q-badge
-          v-else-if="slotProps.row.last_scan_at && isRecent(slotProps.row.last_scan_at)"
-          color="positive"
-          class="q-px-sm"
-        >
-          Online
+        <q-badge v-else-if="slotProps.row._trafficPresence === 'absent'" color="grey-6" class="q-px-sm">
+          No traffic in window
         </q-badge>
-        <span v-else-if="slotProps.row.last_scan_at" class="text-caption text-grey-6">
-          Last seen {{ formatRelativeTime(slotProps.row.last_scan_at) }}
+        <q-badge v-else color="warning" class="q-px-sm">
+          Traffic unknown
+        </q-badge>
+        <span v-if="slotProps.row.last_scan_at" class="text-caption text-grey-6 q-ml-xs">
+          Last scan {{ formatRelativeTime(slotProps.row.last_scan_at) }}
         </span>
-        <span v-else class="text-caption text-grey-6">Unknown</span>
-        <span v-if="slotProps.row._outsideTimeWindow && slotProps.row.last_scan_at" class="text-caption text-grey-6">
-          — last seen {{ formatRelativeTime(slotProps.row.last_scan_at) }}
-        </span>
+        <span v-else class="text-caption text-grey-6 q-ml-xs">Last scan never</span>
       </q-td>
     </template>
 
@@ -251,7 +247,7 @@
 <script setup lang="ts">
 import type { QTableColumn } from 'quasar'
 import type { DeviceItem, DeviceVulnerabilityItem } from '~/types/api'
-import { formatRelativeTime, isRecent } from '~/utils/format'
+import { formatRelativeTime } from '~/utils/format'
 import { isLookupEligible } from '~/utils/device'
 import { severityColor } from '~/utils/severity'
 

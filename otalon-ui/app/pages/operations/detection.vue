@@ -1370,14 +1370,14 @@
           </template>
           <template #body-cell-event_count="props">
             <q-td :props="props" data-test="rhythm-event-count-cell">
-              {{ rhythmEventCount(props.row) }}
+              {{ rhythmEventCount(props.row) ?? 'Unavailable' }}
             </q-td>
           </template>
           <template #body-cell-last_seen="props">
             <q-td :props="props">
               {{ formatDate(props.row.last_seen) }}
               <div v-if="density !== 'dense'" class="text-caption text-muted">
-                {{ rhythmEventCount(props.row) }} event(s) in interval
+                {{ rhythmEventCount(props.row) ?? 'Unavailable' }} event(s) in interval
               </div>
             </q-td>
           </template>
@@ -1457,11 +1457,11 @@
                   </div>
                   <div class="drawer-kpi-tile" data-test="rhythm-kpi-absence-count">
                     <span>Absence events ({{ rhythmRangeLabel }})</span
-                    ><b>{{ selectedRhythm?.recent_absence_count ?? 0 }}</b>
+                    ><b>{{ rhythmSelectedCountsCurrent ? selectedRhythm?.recent_absence_count ?? 0 : rhythm.profileLoading ? 'Loading' : 'Unavailable' }}</b>
                   </div>
                   <div class="drawer-kpi-tile" data-test="rhythm-kpi-frequency-count">
                     <span>Cadence anomalies ({{ rhythmRangeLabel }})</span
-                    ><b>{{ selectedRhythm?.recent_frequency_anomaly_count ?? 0 }}</b>
+                    ><b>{{ rhythmSelectedCountsCurrent ? selectedRhythm?.recent_frequency_anomaly_count ?? 0 : rhythm.profileLoading ? 'Loading' : 'Unavailable' }}</b>
                   </div>
                   <div class="drawer-kpi-tile">
                     <span>Last seen</span><b>{{ formatDate(selectedRhythm?.last_seen ?? null) }}</b>
@@ -1471,10 +1471,13 @@
                   </div>
                 </div>
                 <div class="text-caption text-muted" data-test="rhythm-overview-counts">
-                  {{ selectedRhythm?.recent_absence_count ?? 0 }} absence event(s) and
-                  {{ selectedRhythm?.recent_frequency_anomaly_count ?? 0 }} cadence anomaly event(s) in the selected
-                  {{ rhythmRangeLabel }} window. Live detector state is <b>{{ selectedRhythm?.state ?? '—' }}</b
-                  >.
+                  <template v-if="rhythmSelectedCountsCurrent">
+                    {{ selectedRhythm?.recent_absence_count ?? 0 }} absence event(s) and
+                    {{ selectedRhythm?.recent_frequency_anomaly_count ?? 0 }} cadence anomaly event(s) in the selected
+                    {{ rhythmRangeLabel }} window.
+                  </template>
+                  <template v-else>Selected-window counts {{ rhythm.profileLoading ? 'are loading' : 'are unavailable' }}.</template>
+                  Live detector state is <b>{{ selectedRhythm?.state ?? '—' }}</b>.
                 </div>
                 <div class="text-overline overview-pane__label">Absence deadline</div>
                 <div class="text-caption" data-test="rhythm-overview-deadline">
@@ -1486,6 +1489,9 @@
                   {{ formatDate(selectedRhythm.active_anomaly_since) }}
                 </div>
                 <div class="text-overline overview-pane__label">Event timeline</div>
+                <div v-if="rhythm.eventsError" class="text-negative" role="alert" data-test="rhythm-events-error">
+                  {{ rhythm.eventsError }}
+                </div>
                 <ul class="timeline-list" data-test="rhythm-overview-timeline">
                   <li
                     v-for="(event, index) in rhythm.events"
@@ -1501,7 +1507,7 @@
                     <span class="timeline-row__feat">{{ eventDurationLabel(event) }}</span>
                   </li>
                   <li
-                    v-if="!rhythm.events.length && !rhythm.eventsLoading"
+                    v-if="!rhythm.events.length && !rhythm.eventsLoading && !rhythm.eventsError"
                     class="timeline-row text-muted"
                     data-test="rhythm-timeline-empty"
                   >
@@ -2146,6 +2152,7 @@ const rhythmCustomFrom = ref('')
 const rhythmCustomTo = ref('')
 const rhythmDrawer = ref(false)
 const selectedRhythm = ref<FrequencyProfileResponse | null>(null)
+const rhythmSelectedCountsCurrent = ref(false)
 const rhythmTab = ref<'overview' | 'features' | 'correct'>('overview')
 const toleranceInput = ref('')
 const absenceInput = ref('')
@@ -2320,7 +2327,9 @@ const RHYTHM_STATE_ORDER: Record<string, number> = {
  * tables' "Events" columns mean the same thing: how many detector events
  * this series produced inside the interval being reviewed.
  */
-function rhythmEventCount(profile: FrequencyProfileResponse): number {
+function rhythmEventCount(profile: FrequencyProfileResponse): number | null {
+  if (selectedRhythm.value && rhythmRowKey(selectedRhythm.value) === rhythmRowKey(profile) && !rhythmSelectedCountsCurrent.value)
+    return null
   return (profile.recent_absence_count ?? 0) + (profile.recent_frequency_anomaly_count ?? 0)
 }
 
@@ -2480,6 +2489,8 @@ function rhythmStateKind(state: string): 'ok' | 'warn' | 'err' | 'muted' | 'info
  * so the same precedence holds without a special case.
  */
 function rhythmEffectiveState(row: FrequencyProfileResponse): string {
+  if (selectedRhythm.value && rhythmRowKey(selectedRhythm.value) === rhythmRowKey(row) && !rhythmSelectedCountsCurrent.value)
+    return row.state
   if ((row.recent_absence_count ?? 0) > 0) return 'absence_active'
   if ((row.recent_frequency_anomaly_count ?? 0) > 0) return 'frequency_anomaly'
   return row.state
@@ -2547,11 +2558,31 @@ function deadlineHint(profile: FrequencyProfileResponse): string {
 }
 
 async function openRhythm(row: FrequencyProfileResponse): Promise<void> {
+  const alreadySelected = selectedRhythm.value !== null && rhythmRowKey(selectedRhythm.value) === rhythmRowKey(row)
   selectedRhythm.value = row
+  rhythmSelectedCountsCurrent.value = false
   rhythmDrawer.value = true
-  const refreshed = await rhythm.refreshProfile(row.module as RhythmModule, row.series_id, rhythmFleetSince())
-  if (refreshed && selectedRhythm.value && rhythmRowKey(selectedRhythm.value) === rhythmRowKey(row))
+  if (alreadySelected) await refreshSelectedRhythmProfile()
+}
+
+let rhythmSelectedProfileSeq = 0
+
+async function refreshSelectedRhythmProfile(profile = selectedRhythm.value): Promise<void> {
+  if (!profile) return
+  const seq = ++rhythmSelectedProfileSeq
+  const selectedRequest = selectedRhythm.value !== null && rhythmRowKey(selectedRhythm.value) === rhythmRowKey(profile)
+  if (selectedRequest) rhythmSelectedCountsCurrent.value = false
+  const refreshed = await rhythm.refreshProfile(
+    profile.module as RhythmModule,
+    profile.series_id,
+    ...rhythmReadBounds(),
+  )
+  if (seq !== rhythmSelectedProfileSeq || !selectedRhythm.value || rhythmRowKey(selectedRhythm.value) !== rhythmRowKey(profile))
+    return
+  if (refreshed && selectedRequest) {
     selectedRhythm.value = refreshed
+    rhythmSelectedCountsCurrent.value = true
+  }
 }
 
 /**
@@ -2620,8 +2651,7 @@ async function applyRhythm(): Promise<void> {
         ? 'Correction applied, audited and notified to active detection.'
         : 'Correction applied and audited.',
     })
-    const refreshed = await rhythm.refreshProfile(current.module as RhythmModule, current.series_id)
-    if (refreshed) selectedRhythm.value = refreshed
+    await refreshSelectedRhythmProfile(current)
     await rhythm.loadHistory(current.module as RhythmModule, current.series_id)
     resetRhythmEdits()
     rhythmTab.value = 'correct'
@@ -2629,8 +2659,7 @@ async function applyRhythm(): Promise<void> {
     if (error instanceof RhythmCorrectionConflictError) {
       // Retain the operator's entered values; the atomic server guard rejected the write.
       rhythmConflict.value = error.message
-      const refreshed = await rhythm.refreshProfile(current.module as RhythmModule, current.series_id)
-      if (refreshed) selectedRhythm.value = refreshed
+      await refreshSelectedRhythmProfile(current)
     } else {
       $q.notify({
         type: 'negative',
@@ -2644,12 +2673,13 @@ async function applyRhythm(): Promise<void> {
 
 watch(rhythmModule, (module) => {
   selectedRhythm.value = null
+  rhythmSelectedCountsCurrent.value = false
   rhythmDrawer.value = false
-  void rhythm.loadFleet(module, rhythmFleetSince())
+  void rhythm.loadFleet(module, ...rhythmReadBounds())
 })
 
 watch([rhythmRange, rhythmCustomFrom, rhythmCustomTo], () => {
-  void rhythm.loadFleet(rhythmModule.value, rhythmFleetSince())
+  void rhythm.loadFleet(rhythmModule.value, ...rhythmReadBounds())
 })
 
 watch(selectedRhythm, (profile, previous) => {
@@ -2659,6 +2689,8 @@ watch(selectedRhythm, (profile, previous) => {
   resetRhythmEdits()
   rhythm.clearHistory()
   rhythm.clearEvents()
+  rhythmSelectedProfileSeq += 1
+  rhythmSelectedCountsCurrent.value = false
   // Invalidate any chart request belonging to the previous row so a slow
   // response can never paint into the newly selected series.
   rhythmPlotSeq += 1
@@ -2667,8 +2699,9 @@ watch(selectedRhythm, (profile, previous) => {
   rhythmPlotError.value = null
   rhythmPlotLoading.value = false
   if (!profile) return
+  void refreshSelectedRhythmProfile()
   void rhythm.loadHistory(profile.module as RhythmModule, profile.series_id)
-  void rhythm.loadEvents(profile.module as RhythmModule, profile.series_id, rhythmFleetSince())
+  void rhythm.loadEvents(profile.module as RhythmModule, profile.series_id, ...rhythmReadBounds())
   void refreshRhythmPlot()
 })
 
@@ -2678,7 +2711,8 @@ watch(selectedRhythm, (profile, previous) => {
 watch([rhythmRange, rhythmCustomFrom, rhythmCustomTo], () => {
   const profile = selectedRhythm.value
   if (!profile) return
-  void rhythm.loadEvents(profile.module as RhythmModule, profile.series_id, rhythmFleetSince())
+  void refreshSelectedRhythmProfile()
+  void rhythm.loadEvents(profile.module as RhythmModule, profile.series_id, ...rhythmReadBounds())
   void refreshRhythmPlot()
 })
 
@@ -2691,8 +2725,7 @@ watch(rhythmDrawer, (open) => {
 usePolling(async () => {
   const profile = selectedRhythm.value
   if (!rhythmDrawer.value || !profile) return
-  const refreshed = await rhythm.refreshProfile(profile.module as RhythmModule, profile.series_id)
-  if (refreshed && selectedRhythm.value?.series_id === profile.series_id) selectedRhythm.value = refreshed
+  await refreshSelectedRhythmProfile()
 }, 5000)
 
 watch([toleranceInput, absenceInput], () => {
@@ -2701,7 +2734,7 @@ watch([toleranceInput, absenceInput], () => {
 
 watch(tab, (value) => {
   if (value === 'rhythm' && !rhythm.profiles.length && !rhythm.loading)
-    void rhythm.loadFleet(rhythmModule.value, rhythmFleetSince())
+    void rhythm.loadFleet(rhythmModule.value, ...rhythmReadBounds())
 })
 
 type BoundReviewRow = BoundReviewSeriesSummary & { rowKey: string }
@@ -2712,20 +2745,30 @@ const boundColumns = [
   { name: 'event_count', label: 'Events', field: 'event_count', sortable: true },
   { name: 'latest_event_ts', label: 'Last event', field: 'latest_event_ts', sortable: true },
 ]
-const boundPagination = computed(() => ({
-  sortBy: store.boundedReviewQuery.sort ?? 'state',
-  descending: store.boundedReviewQuery.direction === 'desc',
-  page: Math.floor((store.boundedReviewQuery.offset ?? 0) / (store.boundedReviewQuery.limit ?? 50)) + 1,
-  rowsPerPage: store.boundedReviewQuery.limit ?? 50,
-  rowsNumber: store.boundedReviewPage?.total ?? 0,
-}))
-const childBoundPagination = computed(() => ({
-  sortBy: store.boundedReviewQuery.sort ?? 'state',
-  descending: store.boundedReviewQuery.direction === 'desc',
-  page: Math.floor(store.boundedReviewChildOffset / (store.boundedReviewQuery.limit ?? 50)) + 1,
-  rowsPerPage: store.boundedReviewQuery.limit ?? 50,
-  rowsNumber: store.boundedReviewChildPage?.total ?? 0,
-}))
+const boundPagination = computed(() => {
+  const page = store.boundedReviewPage
+  const offset = page?.offset ?? store.boundedReviewQuery.offset ?? 0
+  const limit = page?.limit ?? store.boundedReviewQuery.limit ?? 50
+  return {
+    sortBy: store.boundedReviewQuery.sort ?? 'state',
+    descending: store.boundedReviewQuery.direction === 'desc',
+    page: Math.floor(offset / limit) + 1,
+    rowsPerPage: limit,
+    rowsNumber: page?.total ?? 0,
+  }
+})
+const childBoundPagination = computed(() => {
+  const page = store.boundedReviewChildPage
+  const offset = page?.offset ?? store.boundedReviewChildOffset
+  const limit = page?.limit ?? store.boundedReviewQuery.limit ?? 50
+  return {
+    sortBy: store.boundedReviewQuery.sort ?? 'state',
+    descending: store.boundedReviewQuery.direction === 'desc',
+    page: Math.floor(offset / limit) + 1,
+    rowsPerPage: limit,
+    rowsNumber: page?.total ?? 0,
+  }
+})
 
 const densityOptions = [
   { label: 'Standard', value: 'standard' },
@@ -3010,15 +3053,11 @@ function rhythmWindow(): { from?: string; to?: string } {
  */
 const RHYTHM_ALL_TIME_SINCE = '1970-01-01T00:00:00.000Z'
 
-/**
- * Lower bound sent to the profiles API for the currently selected range.
- *
- * `undefined` only for a custom range whose "From" the operator has not
- * filled in yet, where there is genuinely no bound to send.
- */
-function rhythmFleetSince(): string | undefined {
-  if (rhythmRange.value === 'All') return RHYTHM_ALL_TIME_SINCE
-  return rhythmWindow().from
+/** Snapshot both bounds together; the upper bound is exclusive and All stays open-ended. */
+function rhythmReadBounds(): [since: string | undefined, until: string | undefined] {
+  if (rhythmRange.value === 'All') return [RHYTHM_ALL_TIME_SINCE, undefined]
+  const { from, to } = rhythmWindow()
+  return [from, to]
 }
 
 const rhythmRangeLabel = computed(() => (rhythmRange.value === 'custom' ? 'custom range' : rhythmRange.value))
@@ -3237,7 +3276,7 @@ onMounted(() => {
       if (store.boundedReviewMode === 'groups' && store.boundedReviewChildGroup)
         refreshes.push(store.loadBoundedReviewChild(store.boundedReviewChildGroup, store.boundedReviewChildOffset))
       if (tab.value === 'rhythm' && !rhythm.loading)
-        refreshes.push(rhythm.loadFleet(rhythmModule.value, rhythmFleetSince()))
+        refreshes.push(rhythm.loadFleet(rhythmModule.value, ...rhythmReadBounds()))
       await Promise.all(refreshes)
     },
     () => store.loading,

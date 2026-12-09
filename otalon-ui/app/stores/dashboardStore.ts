@@ -28,6 +28,8 @@ import type {
   VulnerabilitySummaryData,
 } from '~/types/api'
 
+let nextKpiRequestId = 0
+
 export interface DashboardState {
   kpis: DashboardKpisData | null
   recentAlarms: AnomalyGroupItem[]
@@ -37,6 +39,9 @@ export interface DashboardState {
   protocolIds: TopProtocolItem[]
   deviceInventory: DeviceItem[]
   vulnerabilitySummary: VulnerabilitySummaryData | null
+  kpisLoading: boolean
+  kpiRequestId: number
+  kpiError: string | null
   isLoading: boolean
   isInitialLoad: boolean
   error: string | null
@@ -78,6 +83,9 @@ export const useDashboardStore = defineStore('dashboard', {
     protocolIds: [],
     deviceInventory: [],
     vulnerabilitySummary: null,
+    kpisLoading: false,
+    kpiRequestId: 0,
+    kpiError: null,
     isLoading: false,
     isInitialLoad: true,
     error: null,
@@ -212,14 +220,29 @@ export const useDashboardStore = defineStore('dashboard', {
      * @throws Sets `error` state on failure; does not re-throw.
      */
     async fetchKpis(params?: { start?: string; stop?: string }): Promise<void> {
+      const requestId = ++nextKpiRequestId
+      this.kpiRequestId = requestId
+      this.kpis = null
+      this.kpisLoading = true
       try {
         const response = await $fetch<DashboardKpisResponse>('/api/v1/dashboard/kpis', {
           params,
         })
+        if (requestId !== this.kpiRequestId) return
         this.kpis = response.data[0] ?? null
+        if (this.kpiError) {
+          this.error = removeErrorClaim(this.error, this.kpiError)
+          this.kpiError = null
+        }
       } catch (error: unknown) {
+        if (requestId !== this.kpiRequestId) return
+        this.kpis = null
         const message = extractErrorMessage(error)
-        this.error = `Failed to fetch KPIs: ${message}`
+        if (this.kpiError) this.error = removeErrorClaim(this.error, this.kpiError)
+        this.kpiError = `Failed to fetch KPIs: ${message}`
+        this.error = addErrorClaim(this.error, this.kpiError)
+      } finally {
+        if (requestId === this.kpiRequestId) this.kpisLoading = false
       }
     },
 
@@ -240,7 +263,7 @@ export const useDashboardStore = defineStore('dashboard', {
         this.recentAlarms = response.data
       } catch (error: unknown) {
         const message = extractErrorMessage(error)
-        this.error = `Failed to fetch recent alarms: ${message}`
+        this.error = addErrorClaim(this.error, `Failed to fetch recent alarms: ${message}`)
       }
     },
 
@@ -257,7 +280,7 @@ export const useDashboardStore = defineStore('dashboard', {
         this.health = response
       } catch (error: unknown) {
         const message = extractErrorMessage(error)
-        this.error = `Failed to fetch health status: ${message}`
+        this.error = addErrorClaim(this.error, `Failed to fetch health status: ${message}`)
       }
     },
 
@@ -433,3 +456,14 @@ export const useDashboardStore = defineStore('dashboard', {
     },
   },
 })
+
+function removeErrorClaim(error: string | null, claim: string): string | null {
+  if (!error || error === claim) return null
+  if (error.startsWith(`${claim}; `)) return error.slice(claim.length + 2)
+  if (error.endsWith(`; ${claim}`)) return error.slice(0, -(claim.length + 2))
+  return error.replace(`; ${claim}; `, '; ')
+}
+
+function addErrorClaim(error: string | null, claim: string): string {
+  return error ? (error.includes(claim) ? error : `${error}; ${claim}`) : claim
+}

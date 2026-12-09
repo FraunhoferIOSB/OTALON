@@ -1268,6 +1268,16 @@ export interface TopologyGraphResponse {
   meta: TopologyGraphMeta
 }
 
+/** Read-only packet-presence result for a selected inventory MAC scope. */
+export interface InventoryTrafficPresenceResponse {
+  start: string
+  stop: string
+  present_macs: string[]
+  checked_macs: string[]
+}
+
+export type InventoryTrafficPresenceState = 'present' | 'absent' | 'unknown'
+
 /**
  * Single open-port entry inside the `open_ports_summary` JSON column.
  */
@@ -1506,6 +1516,8 @@ export interface DeviceItem {
    * (audit UI-04). Never sent by the API.
    */
   _outsideTimeWindow?: boolean
+  /** UI-only historical packet evidence for the selected time window. */
+  _trafficPresence?: InventoryTrafficPresenceState
 }
 
 /**

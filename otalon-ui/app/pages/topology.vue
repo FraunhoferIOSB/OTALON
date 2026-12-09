@@ -18,18 +18,47 @@
       </template>
     </q-banner>
 
-    <div style="position: relative; min-height: 300px">
-      <q-inner-loading :showing="topologyStore.isLoading" label="Loading topology…" />
+    <q-banner
+      v-if="showStaleGraphNotice"
+      dense
+      role="alert"
+      data-testid="topology-stale-notice"
+      class="bg-warning text-dark q-mb-sm"
+    >
+      <template #avatar>
+        <q-icon name="history" />
+      </template>
+      The latest topology request failed. The graph below is the last successfully loaded result and may not match the
+      selected time range or current network.
+      <span v-if="graphFailureMessage" class="text-caption block">{{ graphFailureMessage }}</span>
+      <template #action>
+        <q-btn flat dense no-caps label="Retry" @click="reload(true)" />
+      </template>
+    </q-banner>
 
-      <template v-if="!topologyStore.isLoading">
+    <div style="position: relative; min-height: 300px" :class="{ 'topology-stale': showStaleGraphNotice }">
+      <q-inner-loading :showing="showGraphLoading" label="Loading topology…" />
+
+      <template v-if="!showGraphLoading">
+        <div v-if="showGraphFailure" role="alert" data-testid="topology-load-failed" class="topology-failure">
+          <q-icon name="error_outline" color="negative" size="48px" />
+          <div class="text-h6 q-mt-sm">Topology could not be loaded</div>
+          <div class="text-body2 q-mt-xs">
+            This is a failed request, not an empty network. No graph data was received.
+          </div>
+          <div v-if="graphFailureMessage" class="text-caption q-mt-xs">{{ graphFailureMessage }}</div>
+          <q-btn class="q-mt-md" color="primary" no-caps unelevated label="Retry" @click="reload(true)" />
+        </div>
+
         <TopologyNetworkGraph
+          v-else
           :node-count="topology.nodes.length"
           :edge-count="topology.edges.length"
           @node-click="onNodeClick"
           @edge-click="onEdgeClick"
         />
 
-        <q-card flat bordered class="q-mt-sm legend-card">
+        <q-card v-if="!showGraphFailure" flat bordered class="q-mt-sm legend-card">
           <q-card-section class="q-pa-sm">
             <div class="row q-gutter-sm items-center">
               <q-chip
@@ -324,12 +353,113 @@ const nodeLimit = ref(DEFAULT_NODE_LIMIT)
 const topologyNoticeDismissed = ref(false)
 
 /**
+ * Page-local outcome of the graph request.
+ *
+ * `topologyStore.error` cannot be the display source: it is dismissible, it is
+ * cleared when any new request starts, and it is not cleared by a later success.
+ * The page therefore records the outcome of each graph request itself.
+ *
+ * - `graphLoadSettled`: at least one graph request has finished (success or
+ *   failure). Until then the page shows the loading state, never an empty graph.
+ * - `graphLoadFailed`: the most recently finished request failed. Stays set
+ *   until a newer request finishes successfully, so dismissing the error banner
+ *   cannot turn a failure into an apparent empty graph.
+ * - `graphAtFailure`: the (raw) store graph at the moment of that failure. A
+ *   different graph object later (SSE push) is a newer successful result, so
+ *   it is no longer labelled as failed/stale.
+ */
+const graphLoadSettled = ref(false)
+const graphLoadFailed = ref(false)
+const graphFailureMessage = ref<string | null>(null)
+const graphAtFailure = shallowRef<object | null>(null)
+const outstandingGraphLoads = ref(0)
+
+const showGraphLoading = computed(
+  () => topologyStore.isLoading || outstandingGraphLoads.value > 0 || !graphLoadSettled.value,
+)
+/** The failed request is the latest word: the store graph (if any) is the one retained from before it. */
+const graphIsFromBeforeFailure = computed(() => {
+  if (!graphLoadFailed.value) return false
+  const graph = topologyStore.graph
+  return graph === null ? graphAtFailure.value === null : toRaw(graph) === graphAtFailure.value
+})
+/** Failed request and nothing to show: render an explicit failure state, not an empty graph. */
+const showGraphFailure = computed(() => graphIsFromBeforeFailure.value && topologyStore.graph === null)
+/** Failed request but an earlier graph is shown: label it as stale. */
+const showStaleGraphNotice = computed(
+  () => graphIsFromBeforeFailure.value && topologyStore.graph !== null && !showGraphLoading.value,
+)
+
+function recordGraphOutcome(failureMessage: string | null): void {
+  graphLoadFailed.value = failureMessage !== null
+  graphFailureMessage.value = failureMessage
+  graphAtFailure.value = failureMessage !== null && topologyStore.graph !== null ? toRaw(topologyStore.graph) : null
+  graphLoadSettled.value = true
+}
+
+/**
+ * Run one graph request and record whether it succeeded.
+ *
+ * `fetchGraph` clears the store error when it starts and sets it on failure
+ * without throwing, so a non-null error after it resolves means this request
+ * failed. This is only unambiguous when requests do not overlap, which
+ * {@link scheduleGraphLoad} guarantees.
+ */
+async function runGraphLoad(): Promise<void> {
+  try {
+    const { start, stop } = appStore.freshApiTimeParams()
+    await topologyStore.fetchGraph(start, stop, nodeLimit.value)
+    recordGraphOutcome(topologyStore.error)
+  } catch (error: unknown) {
+    recordGraphOutcome(error instanceof Error ? error.message : 'Topology request could not be started')
+    throw error
+  } finally {
+    outstandingGraphLoads.value -= 1
+  }
+}
+
+let activeGraphLoad: Promise<void> | null = null
+let queuedGraphLoad: Promise<void> | null = null
+
+function ignoreRejection(): void {}
+
+/**
+ * Serialize graph requests: at most one in flight plus one queued.
+ *
+ * A call made while a request is running shares a single queued follow-up that
+ * starts after the running one finishes (fresh time parameters and node limit
+ * are read when it starts). Responses can therefore not overwrite each other
+ * out of order and each request has an unambiguous outcome.
+ */
+function scheduleGraphLoad(): Promise<void> {
+  const start = (): Promise<void> => {
+    const run: Promise<void> = runGraphLoad().finally(() => {
+      if (activeGraphLoad === run && queuedGraphLoad === null) activeGraphLoad = null
+    })
+    activeGraphLoad = run
+    return run
+  }
+
+  if (activeGraphLoad === null) {
+    outstandingGraphLoads.value += 1
+    return start()
+  }
+  if (queuedGraphLoad === null) {
+    outstandingGraphLoads.value += 1
+    queuedGraphLoad = activeGraphLoad.catch(ignoreRejection).then(() => {
+      queuedGraphLoad = null
+      return start()
+    })
+  }
+  return queuedGraphLoad
+}
+
+/**
  * Reload topology data from the API using the current time parameters.
  */
 async function reload(resetTopologyNotice = false): Promise<void> {
   if (resetTopologyNotice) topologyNoticeDismissed.value = false
-  const { start, stop } = appStore.freshApiTimeParams()
-  await topologyStore.fetchGraph(start, stop, nodeLimit.value)
+  await scheduleGraphLoad()
   await devicesStore.fetchDevices()
 }
 
@@ -592,6 +722,20 @@ function navigateToConnections(): void {
 .legend-card {
   background-color: var(--cd-surface);
   border-color: var(--cd-border);
+}
+
+.topology-failure {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 300px;
+  text-align: center;
+}
+
+.topology-stale {
+  outline: 2px dashed var(--q-warning, #f2c037);
+  outline-offset: -2px;
 }
 
 .topo-detail-dialog {

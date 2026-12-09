@@ -4,8 +4,8 @@
       :value="signalLabel"
       label="Signal"
       icon="traffic"
-      :signal-color="mappedSignalColor"
-      :trend-label="dashboardStore.anomalyCount > 0 ? `${dashboardStore.anomalyCount} active` : 'All clear'"
+      :signal-color="signalColor"
+      :trend-label="dashboardStore.kpis ? `${dashboardStore.kpis.anomaly_count} alarms in window` : ''"
       to="/alarms"
     />
   </div>
@@ -34,5 +34,13 @@ const mappedSignalColor = computed<SignalColor>(() => {
   return BACKEND_SIGNAL_MAP[dashboardStore.signalColor] ?? 'info'
 })
 
-const signalLabel = computed(() => SIGNAL_LABELS[mappedSignalColor.value] ?? dashboardStore.signalColor)
+const signalColor = computed<SignalColor | undefined>(() =>
+  dashboardStore.kpis ? mappedSignalColor.value : undefined,
+)
+
+const signalLabel = computed(() => {
+  if (dashboardStore.kpisLoading) return 'Loading...'
+  if (!dashboardStore.kpis) return 'Unavailable'
+  return SIGNAL_LABELS[mappedSignalColor.value] ?? dashboardStore.signalColor
+})
 </script>

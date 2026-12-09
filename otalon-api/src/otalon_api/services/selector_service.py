@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, fields as dataclass_fields
 from typing import Any
 
 from loguru import logger
+from otalon_common.uci import parse_uci
 
 from otalon_api.api.schemas.timeseries import (
     SelectorAlarmPageRequest,
@@ -48,6 +50,8 @@ from otalon_api.services.timeseries_service import TimeseriesService
 from otalon_api.settings import Settings
 
 _PROFILE_BATCH = 250
+_HAS_BOUNDS = 1
+_HAS_FREQUENCY = 2
 _LABEL_PAIR_BATCH = 125  # <=125 endpoint pairs -> <=125 IPs and <=125 MACs per metadata call
 
 
@@ -131,6 +135,128 @@ def _close(iterator: Any) -> None:
         close()
 
 
+_CONN_UCI_SEGMENTS = 9
+
+
+@dataclass(slots=True)
+class _ConnRow:
+    """Private cheap, unvalidated off-page projection of one ``conn`` selector row.
+
+    Field names, order and defaults mirror ``SelectorItem`` exactly. It exists only
+    inside one ``ConnectionSelectorPopulation.page`` call so the global
+    state/label/filter/sort work does not pay one Pydantic validation per grouped
+    row. Only the RETURNED rows are materialized (and thereby validated) as
+    ``SelectorItem`` after the final state/label/collapsed enrichment; no
+    ``_ConnRow`` escapes the call.
+    """
+
+    module: str
+    series_id: str
+    timeseries_id: str | None
+    series_display: str | None
+    display_label: str
+    presence: str
+    profiled: bool
+    has_frequency_profile: bool
+    state: str
+    is_wildcard: bool
+    member_count: int
+    collapsed_port_count: int | None
+    rule_trained: bool
+    source_ip: str | None
+    source_mac: str | None
+    destination_ip: str | None
+    destination_mac: str | None
+    source_label: str | None
+    destination_label: str | None
+    protocol: str | None
+    port: str | None
+    name: str | None
+    ip: str | None
+
+
+_CONN_ROW_FIELDS: tuple[str, ...] = tuple(f.name for f in dataclass_fields(_ConnRow))
+
+
+def _conn_row(
+    series_id: str,
+    *,
+    presence: str,
+    profiled: bool,
+    has_frequency_profile: bool,
+    member_count: int,
+    rule_trained: bool,
+) -> _ConnRow:
+    """Project one connection key exactly like ``conn_item`` (defaults: normal, no collapsed count).
+
+    Canonical inputs (exact ``str`` / ``bool`` / non-negative ``int``) take the cheap
+    path. Anything else is routed through the real ``conn_item`` so the schema still
+    rejects (or coerces) it immediately, exactly as before, instead of being hidden
+    by an off-page drop.
+    """
+    if (
+        presence not in ("live", "silent")
+        or type(series_id) is not str
+        or type(profiled) is not bool
+        or type(has_frequency_profile) is not bool
+        or type(rule_trained) is not bool
+        or type(member_count) is not int
+        or member_count < 0
+    ):
+        item = conn_item(
+            series_id,
+            presence=presence,  # type: ignore[arg-type]
+            profiled=profiled,
+            has_frequency_profile=has_frequency_profile,
+            member_count=member_count,
+            rule_trained=rule_trained,
+        )
+        return _ConnRow(**{name: getattr(item, name) for name in _CONN_ROW_FIELDS})
+    parts = series_id.split("/")
+    while len(parts) < _CONN_UCI_SEGMENTS:
+        parts.append("")
+    src_mac, dst_mac = parts[0], parts[1]
+    src_ip, dst_ip = parts[4], parts[5]
+    src_port, dst_port = parts[6], parts[7]
+    protocol_parts = [p for p in parts[8].split(":") if p]
+    protocol = protocol_parts[-1] if protocol_parts else "Unknown"
+    return _ConnRow(
+        module="conn",
+        series_id=series_id,
+        timeseries_id=series_id,
+        series_display=series_id,
+        display_label=series_id,
+        presence=presence,
+        profiled=profiled,
+        has_frequency_profile=has_frequency_profile,
+        state="normal",
+        is_wildcard=src_port == "*" or dst_port == "*",
+        member_count=member_count,
+        collapsed_port_count=None,
+        rule_trained=rule_trained,
+        source_ip=src_ip or None,
+        source_mac=src_mac or None,
+        destination_ip=dst_ip or None,
+        destination_mac=dst_mac or None,
+        source_label=src_ip or src_mac,
+        destination_label=dst_ip or dst_mac,
+        protocol=protocol,
+        port=dst_port if dst_port and dst_port != "*" else None,
+        name=None,
+        ip=None,
+    )
+
+
+_Row = _ConnRow | SelectorItem
+
+
+def _materialize(row: _Row) -> SelectorItem:
+    """Validate ONE returned row into the public schema (identity for an existing item)."""
+    if isinstance(row, SelectorItem):
+        return row
+    return SelectorItem(**{name: getattr(row, name) for name in _CONN_ROW_FIELDS})
+
+
 class ConnectionSelectorPopulation:
     """Selector page population for ``source == "conn"``.
 
@@ -179,11 +305,11 @@ class ConnectionSelectorPopulation:
         groups = self._aggregation.build_wildcard_groups(raw_ids)
         profiled_bases, frequency_bases = self._profile_bases(raw_ids)
 
-        rows: list[SelectorItem] = []
+        rows: list[Any] = []
         for wildcard, (members, rule_trained) in sorted(groups.items()):
             bases = [base_key_without_ports(m) for m in members]
             rows.append(
-                conn_item(
+                _conn_row(
                     wildcard,
                     presence="live",
                     profiled=any(b in profiled_bases for b in bases),
@@ -198,7 +324,7 @@ class ConnectionSelectorPopulation:
         )
         for sid in silent_ids:
             rows.append(
-                conn_item(
+                _conn_row(
                     sid,
                     presence="silent",
                     profiled=True,
@@ -225,7 +351,8 @@ class ConnectionSelectorPopulation:
         rows = self._sort(rows, request.sort, request.direction)
 
         total = len(rows)
-        items = rows[request.offset : request.offset + request.limit]
+        # Validate ONLY the returned rows (one SelectorItem validation per row).
+        items = [_materialize(row) for row in rows[request.offset : request.offset + request.limit]]
         if not needs_labels:
             self._apply_labels(items)
         self._enrich_collapsed(items, start_str, stop_str)
@@ -269,20 +396,63 @@ class ConnectionSelectorPopulation:
         return [str(i) for i in ids]
 
     def _profile_bases(self, ids: Sequence[str]) -> tuple[set[tuple[str, ...]], set[tuple[str, ...]]]:
-        """Union flagged base keys across <=250-ID batches (global base correlation)."""
+        """Correlate canonical ``conn`` profile identities across the full ID set.
+
+        Semantics equal the retained ``query_selector_profile_flags('conn', ...)``
+        unioned over every raw ID: only ``module = 'conn'`` bounds/frequency rows
+        count (no legacy ``netcap`` alias); a profile is admitted by a raw ID when
+        its identity equals the raw ID, ``srcPort/*``, ``*/dstPort`` or ``*/*``
+        for that ID; admitted base keys are unioned globally, so a later raw
+        member admitting a profile marks the shared base for every sibling.
+        ``profiled`` = bounds OR frequency, ``frequency`` is a subset of it.
+
+        Memory is inverted: the compact profile stream is folded into ONE
+        request-local ``{profile_id: flag bits}`` map (O(profile IDs)), then the
+        raw IDs are scanned once, building the four candidate strings of ONE raw
+        ID at a time and testing them against that map. No 4*N candidate map is
+        ever materialized.
+        """
         profiled: set[tuple[str, ...]] = set()
         frequency: set[tuple[str, ...]] = set()
-        for offset in range(0, len(ids), _PROFILE_BATCH):
-            batch = list(ids[offset : offset + _PROFILE_BATCH])
-            self._stats["flag_queries"] += 1
-            flags = self._postgres.query_selector_profile_flags("conn", batch)
-            for series_id, flag in flags.items():
-                if flag.get("profiled") or flag.get("has_frequency_profile"):
-                    base = base_key_without_ports(series_id)
-                    if flag.get("profiled"):
-                        profiled.add(base)
-                    if flag.get("has_frequency_profile"):
-                        frequency.add(base)
+        if not ids:
+            return profiled, frequency
+
+        index: dict[str, int] = {}
+        iterator = self._postgres.iter_selector_profile_identity_batches("conn")
+        self._stats["flag_queries"] += 1
+        try:
+            for batch in iterator:
+                for profile in batch:
+                    bits = (_HAS_BOUNDS if profile.get("has_bounds") else 0) | (
+                        _HAS_FREQUENCY if profile.get("has_frequency_profile") else 0
+                    )
+                    if bits:
+                        profile_id = str(profile["series_id"])
+                        index[profile_id] = index.get(profile_id, 0) | bits
+        finally:
+            _close(iterator)
+
+        lookup = index.get
+        for series_id in ids:
+            if len(series_id) > 512:
+                raise ValueError("selector IDs must contain at most 512 characters")
+            if not index:
+                continue
+            parts = parse_uci(series_id)
+            prefix = f"{parts.src_mac}/{parts.dst_mac}/{parts.vlan}/{parts.ip_proto}/{parts.src_ip}/{parts.dst_ip}"
+            protocols = parts.protocols
+            bits = (
+                lookup(series_id, 0)
+                | lookup(f"{prefix}/{parts.src_port}/*/{protocols}", 0)
+                | lookup(f"{prefix}/*/{parts.dst_port}/{protocols}", 0)
+                | lookup(f"{prefix}/*/*/{protocols}", 0)
+            )
+            if not bits:
+                continue
+            base = (parts.src_mac, parts.dst_mac, parts.vlan, parts.ip_proto, parts.src_ip, parts.dst_ip, protocols)
+            profiled.add(base)
+            if bits & _HAS_FREQUENCY:
+                frequency.add(base)
         return profiled, frequency
 
     def _silent_profiles(self, live_keys: set[str], *, keep: bool) -> tuple[list[str], int, int]:
@@ -328,11 +498,11 @@ class ConnectionSelectorPopulation:
 
     def _apply_selected_group(
         self,
-        rows: list[SelectorItem],
+        rows: list[Any],
         members: list[str],
         global_profiled: set[tuple[str, ...]],
         global_frequency: set[tuple[str, ...]],
-    ) -> list[SelectorItem]:
+    ) -> list[Any]:
         """Selected-group filter + absent appends (UI ``alarmFilteredConnections``)."""
         member_index = _UciMatchIndex()
         for member in members:
@@ -357,7 +527,7 @@ class ConnectionSelectorPopulation:
         for sid in absent:
             b = base_key_without_ports(sid)
             base.append(
-                conn_item(
+                _conn_row(
                     sid,
                     presence="silent",
                     profiled=b in profiled,
@@ -369,7 +539,7 @@ class ConnectionSelectorPopulation:
         return base
 
     @staticmethod
-    def _mark_state(rows: list[SelectorItem], scope_members: list[str]) -> None:
+    def _mark_state(rows: Sequence[_Row], scope_members: list[str]) -> None:
         """State is member->candidate over the union of the loaded alarm scope."""
         if not scope_members:
             return
@@ -382,7 +552,7 @@ class ConnectionSelectorPopulation:
 
     # -------------------------------------------------------------- metadata
 
-    def _apply_labels(self, items: Sequence[SelectorItem]) -> None:
+    def _apply_labels(self, items: Sequence[_Row]) -> None:
         """Resolve labels in <=125 endpoint-pair batches; devices are discarded per batch."""
         pairs: dict[tuple[str, str], None] = {}
         for item in items:
@@ -426,7 +596,7 @@ class ConnectionSelectorPopulation:
     # ------------------------------------------------------ filters and sort
 
     @staticmethod
-    def _passes(item: SelectorItem, request: SelectorPageRequest) -> bool:
+    def _passes(item: _Row, request: SelectorPageRequest) -> bool:
         if request.state is not None and item.state != request.state:
             return False
         if request.q is not None:
@@ -466,9 +636,9 @@ class ConnectionSelectorPopulation:
         return True
 
     @staticmethod
-    def _sort(rows: list[SelectorItem], sort: str, direction: str) -> list[SelectorItem]:
+    def _sort(rows: list[_Row], sort: str, direction: str) -> list[_Row]:
         """Primary direction only; nulls last both ways; ties live, module, series_id ascending."""
-        keys: dict[str, Callable[[SelectorItem], str | None]] = {
+        keys: dict[str, Callable[[_Row], str | None]] = {
             "identity": lambda r: r.series_id,
             "state": lambda r: "0" if r.state == "anomaly" else "1",
             "source": lambda r: r.source_label,

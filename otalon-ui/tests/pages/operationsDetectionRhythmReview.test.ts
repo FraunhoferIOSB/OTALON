@@ -467,7 +467,7 @@ describe('Rhythm Review fleet table', () => {
 
     rhythmStub.loadFleet.mockClear()
     await refreshLoader?.()
-    expect(rhythmStub.loadFleet).toHaveBeenCalledWith('conn', '1970-01-01T00:00:00.000Z')
+    expect(rhythmStub.loadFleet).toHaveBeenCalledWith('conn', '1970-01-01T00:00:00.000Z', undefined)
 
     rhythmStub.loadFleet.mockClear()
     rhythmStub.loading = true
@@ -658,6 +658,7 @@ describe('Rhythm Review drawer parity with mockup 004', () => {
     const { wrapper, vm } = await mountRhythm()
     vm.rhythmRange = '1h'
     await flushPromises()
+    rhythmStub.refreshProfile.mockResolvedValueOnce({ ...recoveredRow })
     vm.openRhythm(recoveredRow)
     await flushPromises()
 
@@ -693,7 +694,9 @@ describe('Rhythm Review drawer event timeline', () => {
     vm.openRhythm(absentRow)
     await flushPromises()
 
-    expect(rhythmStub.loadEvents).toHaveBeenCalledWith('conn', 'series-absent', expect.any(String))
+    expect(rhythmStub.loadEvents).toHaveBeenCalledWith('conn', 'series-absent', expect.any(String), expect.any(String))
+    const [, , since, until] = rhythmStub.loadEvents.mock.calls[0]!
+    expect(Date.parse(until) - Date.parse(since)).toBe(60 * 60 * 1000)
   })
 
   it('states an empty timeline instead of implying no data exists', async () => {
@@ -869,5 +872,31 @@ describe('Per-series correction history', () => {
     await flushPromises()
 
     expect(rhythmStub.loadHistory).toHaveBeenCalledWith('conn', 'series-absent')
+  })
+})
+
+describe('Cadence rolling window review', () => {
+  it('keeps the selected interval width across a clock-second boundary', async () => {
+    const { vm } = await mountRhythm()
+    vm.rhythmRange = '1h'
+    await flushPromises()
+    rhythmStub.loadFleet.mockClear()
+    const reload = operationsRefresh.register.mock.calls.at(-1)?.[0] as (() => Promise<void>) | undefined
+    expect(reload).toBeDefined()
+    const realNow = Date.now.bind(Date)
+    let clock = Date.parse('2026-12-02T10:00:00.999Z')
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => {
+      if (!new Error().stack?.includes('rangeToWindow')) return realNow()
+      return clock++
+    })
+    try {
+      await reload?.()
+      const [, since, until] = rhythmStub.loadFleet.mock.calls.at(-1) ?? []
+      expect(since).toBeDefined()
+      expect(until).toBeDefined()
+      expect(Date.parse(until!) - Date.parse(since!)).toBe(3_600_000)
+    } finally {
+      now.mockRestore()
+    }
   })
 })

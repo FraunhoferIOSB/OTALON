@@ -35,12 +35,16 @@ def make_request(source: str, **kwargs: Any) -> SelectorPageRequest:
 
 
 class FakeInflux:
-    """In-memory stand-in for ``query_selector_distinct_page`` (asserts <=250 per read)."""
+    """In-memory selector repository stand-in with explicitly bounded stream batches."""
 
     def __init__(self, ids: Sequence[str], *, mac: bool) -> None:
         self.ids = sorted(set(ids))
         self.mac = mac
         self.calls: list[dict[str, Any]] = []
+        self.protocol_stream_calls: list[dict[str, Any]] = []
+        self.protocol_stream_batch_sizes: list[int] = []
+        self.protocol_stream_closed = 0
+        self.protocol_stream_cancelled = 0
         self.fail = False
 
     def query_selector_distinct_page(self, **kw: Any) -> Any:
@@ -68,6 +72,22 @@ class FakeInflux:
             offset=kw["offset"],
             has_more=kw["offset"] + len(page) < len(pool),
         )
+
+    def iter_selector_protocol_ids(self, **kw: Any) -> Iterator[list[str]]:
+        self.protocol_stream_calls.append(kw)
+        if self.fail:
+            raise RuntimeError("influx down")
+
+        def batches() -> Iterator[list[str]]:
+            try:
+                for offset in range(0, len(self.ids), 250):
+                    batch = self.ids[offset : offset + 250]
+                    self.protocol_stream_batch_sizes.append(len(batch))
+                    yield batch
+            finally:
+                self.protocol_stream_closed += 1
+
+        return batches()
 
 
 class FakePostgres:
@@ -471,6 +491,172 @@ def test_proto_selected_group_matches_raw_or_label_and_silent_known_stacks() -> 
     assert [i.series_id for i in silent] == ["7777"]
     assert silent[0].state == "normal" and silent[0].protocol == "7777"
     assert resp.silent_profiled_total == 1
+
+
+def test_proto_vocabulary_stream_batches_exact_silent_total_and_scope_aliases() -> None:
+    from otalon_api.domain.netcap.models import proto_series_hash
+
+    readable = "Ethernet:IPv4:TCP"
+    hashed = proto_series_hash(readable)
+    unknown_hash = "987654321"
+    ids = [hashed, readable, "raw-readable", unknown_hash, "999999999"]
+    ids.extend(f"unknown-{n:04d}" for n in range(747))
+    resolver = FakeResolver({hashed: readable})
+    profiles = [hashed, readable, unknown_hash, "raw-readable", "silent-unknown"]
+    pg = FakePostgres(
+        profiles=profiles,
+        groups=[{"id": GROUP_A, "series_ids": [readable], "protocols": [], "enrichment": {}}],
+    )
+    influx = FakeInflux(ids, mac=False)
+    pop = build(influx, pg, resolver)
+
+    off = pop.page(make_request("proto_traffic", offset=250, limit=250))
+    assert off.silent_profiled_total == 1
+    assert [item.series_id for item in off.items] == sorted(ids)[250:500]
+    assert off.total == len(ids) and off.has_more is True
+    assert len(influx.protocol_stream_calls) == 1
+    assert influx.protocol_stream_closed == 1
+    assert influx.protocol_stream_calls[0] == {
+        "start": START.isoformat(),
+        "stop": STOP.isoformat(),
+        "nonzero": False,
+        "fields": [],
+    }
+    assert len(influx.calls) == 1
+    assert len(influx.calls) == 1
+
+    on = pop.page(make_request("proto_traffic", offset=250, limit=250, include_silent_profiled=True))
+    assert on.silent_profiled_total == off.silent_profiled_total
+    expected_with_silent = sorted([*ids, "silent-unknown"])
+    assert [item.series_id for item in on.items] == expected_with_silent[250:500]
+    assert on.total == len(ids) + 1 and on.has_more is True
+    assert len(influx.protocol_stream_calls) == 2
+    assert influx.protocol_stream_closed == 2
+
+    selected = pop.page(make_request("proto_traffic", alarm_group_id=GROUP_A, include_silent_profiled=True))
+    assert [item.series_id for item in selected.items if item.presence == "live"] == [hashed, readable]
+    assert sorted(item.series_id for item in selected.items if item.presence == "silent") == [
+        unknown_hash,
+        "raw-readable",
+        "silent-unknown",
+    ]
+    assert selected.silent_profiled_total == 3
+
+    empty_scope = pop.page(make_request("proto_traffic", alarm_group_ids=[], include_silent_profiled=True))
+    assert all(item.state == "normal" for item in empty_scope.items if item.presence == "live")
+    assert empty_scope.silent_profiled_total == 1
+    assert influx.protocol_stream_batch_sizes[:4] == [250, 250, 250, 2]
+    assert all(size <= 250 for size in influx.protocol_stream_batch_sizes)
+
+
+def test_protocol_repository_stream_uses_reader_and_closes_on_exhaustion_and_early_close() -> None:
+    class FakeColumn:
+        def __init__(self, values: list[str]) -> None:
+            self.values = values
+
+        def __len__(self) -> int:
+            return len(self.values)
+
+        def __getitem__(self, index: int) -> Any:
+            return SimpleNamespace(as_py=lambda: self.values[index])
+
+    class FakeSchema:
+        def get_field_index(self, name: str) -> int:
+            return 0 if name == "series_id" else -1
+
+    class FakeRecordBatch:
+        schema = FakeSchema()
+
+        def __init__(self, values: list[str]) -> None:
+            self.values = values
+
+        def column(self, index: int) -> FakeColumn:
+            assert index == 0
+            return FakeColumn(self.values)
+
+    class FakeReader:
+        schema = FakeSchema()
+
+        def __init__(self, values: list[str]) -> None:
+            self.values = values
+            self.closed = 0
+            self.cancelled = 0
+
+        def __iter__(self) -> Iterator[FakeRecordBatch]:
+            yield FakeRecordBatch(self.values)
+
+        def close(self) -> None:
+            self.closed += 1
+
+        def cancel(self) -> None:
+            self.cancelled += 1
+
+    repo = InfluxRepository.__new__(InfluxRepository)
+    repo.database = "db"
+    values = [f"proto-{n:04d}" for n in range(501)]
+    reader = FakeReader(values)
+    client = MagicMock()
+    client.query.return_value = reader
+    repo._client = client  # type: ignore[attr-defined]
+
+    batches = repo.iter_selector_protocol_ids(start=START.isoformat(), stop=STOP.isoformat())
+    result = list(batches)
+    assert [len(batch) for batch in result] == [250, 250, 1]
+    assert [item for batch in result for item in batch] == values
+    assert reader.closed == 1 and reader.cancelled == 0
+    args, kwargs = client.query.call_args
+    assert kwargs["mode"] == "reader"
+    assert "SELECT series_id FROM eligible ORDER BY series_id ASC" in args[0]
+    assert "TRIM(CAST(\"protocol\" AS VARCHAR)) AS series_id" in args[0]
+    assert "time >=" in args[0] and "time <=" in args[0]
+
+    early_reader = FakeReader(values)
+    client.query.return_value = early_reader
+    early = repo.iter_selector_protocol_ids(start=START.isoformat(), stop=STOP.isoformat())
+    assert len(next(early)) == 250
+    early.close()
+    assert early_reader.cancelled == 1 and early_reader.closed == 1
+
+    from otalon_api.domain.netcap.models import PROTO_FEATURES
+
+    nonzero_reader = FakeReader(values[:1])
+    client.query.return_value = nonzero_reader
+    nonzero = repo.iter_selector_protocol_ids(
+        start=START.isoformat(), stop=STOP.isoformat(), nonzero=True, fields=[PROTO_FEATURES[0]]
+    )
+    assert list(nonzero) == [[values[0]]]
+    assert f'SUM("{PROTO_FEATURES[0]}")' in client.query.call_args.args[0]
+    assert nonzero_reader.closed == 1
+
+
+def test_protocol_repository_stream_closes_reader_after_iteration_error() -> None:
+    class BrokenReader:
+        schema = SimpleNamespace(get_field_index=lambda name: 0 if name == "series_id" else -1)
+
+        def __init__(self) -> None:
+            self.closed = 0
+            self.cancelled = 0
+
+        def __iter__(self) -> Iterator[Any]:
+            raise RuntimeError("reader failed")
+            yield None
+
+        def close(self) -> None:
+            self.closed += 1
+
+        def cancel(self) -> None:
+            self.cancelled += 1
+
+    repo = InfluxRepository.__new__(InfluxRepository)
+    repo.database = "db"
+    reader = BrokenReader()
+    client = MagicMock()
+    client.query.return_value = reader
+    repo._client = client  # type: ignore[attr-defined]
+    batches = repo.iter_selector_protocol_ids(start=START.isoformat(), stop=STOP.isoformat())
+    with pytest.raises(RuntimeError, match="reader failed"):
+        next(batches)
+    assert reader.cancelled == 1 and reader.closed == 1
 
 
 def test_proto_protocol_sort_nulls_none_and_ties_live_first() -> None:

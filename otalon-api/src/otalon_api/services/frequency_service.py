@@ -159,7 +159,13 @@ class FrequencyService:
         self._relative_floor_factor = max(float(relative_floor_factor), 0.0)
 
     @run_in_thread
-    def get_profile(self, module: str, series_id: str, since: datetime | None = None) -> FrequencyProfileResponse:
+    def get_profile(
+        self,
+        module: str,
+        series_id: str,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> FrequencyProfileResponse:
         """Return the profile and rhythm state for one series.
 
         A series without a trained profile is NOT an error: it yields a
@@ -169,6 +175,8 @@ class FrequencyService:
         Args:
             module: Detection module name.
             series_id: Series identifier (UCI for ``conn``).
+            since: Optional inclusive anomaly start bound.
+            until: Optional exclusive anomaly start bound.
 
         Returns:
             The profile response, always populated.
@@ -181,12 +189,22 @@ class FrequencyService:
             return _no_profile_response(module, series_id, now)
 
         open_anomaly = self._postgres_repo.query_open_frequency_anomaly(module, resolved_series_id)
-        absence_counts = (
-            self._postgres_repo.count_recent_absence_anomalies(module, [resolved_series_id], since) if since else {}
-        )
-        frequency_counts = (
-            self._postgres_repo.count_recent_frequency_anomalies(module, [resolved_series_id], since) if since else {}
-        )
+        if since is not None or until is not None:
+            if until is None:
+                absence_counts = self._postgres_repo.count_recent_absence_anomalies(module, [resolved_series_id], since)
+                frequency_counts = self._postgres_repo.count_recent_frequency_anomalies(
+                    module, [resolved_series_id], since
+                )
+            else:
+                absence_counts = self._postgres_repo.count_recent_absence_anomalies(
+                    module, [resolved_series_id], since, until=until
+                )
+                frequency_counts = self._postgres_repo.count_recent_frequency_anomalies(
+                    module, [resolved_series_id], since, until=until
+                )
+        else:
+            absence_counts = {}
+            frequency_counts = {}
         response = self._build_response(
             rows[0],
             now,
@@ -214,6 +232,7 @@ class FrequencyService:
         module: str,
         series_ids: Sequence[str] | None = None,
         since: datetime | None = None,
+        until: datetime | None = None,
     ) -> list[FrequencyProfileResponse]:
         """Return profiles for a module, optionally restricted to some series.
 
@@ -224,6 +243,8 @@ class FrequencyService:
         Args:
             module: Detection module name.
             series_ids: Optional series filter.
+            since: Optional inclusive anomaly start bound.
+            until: Optional exclusive anomaly start bound.
 
         Returns:
             One response per profile (and per requested-but-unprofiled
@@ -231,20 +252,21 @@ class FrequencyService:
         """
         now = datetime.now(timezone.utc)
         rows = self._postgres_repo.query_frequency_profiles(module, series_ids)
-        absence_counts = (
-            self._postgres_repo.count_recent_absence_anomalies(
-                module, [str(row.get("series_id", "")) for row in rows], since
-            )
-            if since
-            else {}
-        )
-        frequency_counts = (
-            self._postgres_repo.count_recent_frequency_anomalies(
-                module, [str(row.get("series_id", "")) for row in rows], since
-            )
-            if since
-            else {}
-        )
+        if since is not None or until is not None:
+            series_for_counts = [str(row.get("series_id", "")) for row in rows]
+            if until is None:
+                absence_counts = self._postgres_repo.count_recent_absence_anomalies(module, series_for_counts, since)
+                frequency_counts = self._postgres_repo.count_recent_frequency_anomalies(module, series_for_counts, since)
+            else:
+                absence_counts = self._postgres_repo.count_recent_absence_anomalies(
+                    module, series_for_counts, since, until=until
+                )
+                frequency_counts = self._postgres_repo.count_recent_frequency_anomalies(
+                    module, series_for_counts, since, until=until
+                )
+        else:
+            absence_counts = {}
+            frequency_counts = {}
         responses = [
             self._build_response(
                 row,
@@ -459,6 +481,7 @@ class FrequencyService:
         series_id: str,
         since: datetime | None = None,
         limit: int = 50,
+        until: datetime | None = None,
     ) -> FrequencyEventsResponse:
         """Return the newest rhythm anomaly episodes for one series.
 
@@ -468,19 +491,25 @@ class FrequencyService:
         An empty envelope is a normal outcome for a series that never
         deviated from its cadence, not an error.
 
-        ``since`` is optional so an unbounded "all history" timeline is
-        expressible; the ``limit`` is what bounds the response either way.
+        Both ends are optional so "all history" is expressible; the
+        ``limit`` is what bounds the response either way.
 
         Args:
             module: Detection module name.
             series_id: Series identifier.
             since: Optional inclusive lower bound applied to ``start_ts``.
             limit: Maximum number of episodes to return.
+            until: Optional exclusive upper bound applied to ``start_ts``.
 
         Returns:
             The event envelope, newest episode first.
         """
-        rows = self._postgres_repo.query_recent_frequency_events(module, series_id, since, limit + 1)
+        if until is None:
+            rows = self._postgres_repo.query_recent_frequency_events(module, series_id, since, limit + 1)
+        else:
+            rows = self._postgres_repo.query_recent_frequency_events(
+                module, series_id, since, limit + 1, until=until
+            )
         truncated = len(rows) > limit
         records = [_event_record(row) for row in rows[:limit]]
         return FrequencyEventsResponse(

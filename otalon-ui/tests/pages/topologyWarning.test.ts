@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { nextTick, reactive, ref, watch, type Ref } from 'vue'
+import { computed, nextTick, reactive, ref, shallowRef, toRaw, watch, type Ref } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import ts from 'typescript'
 
@@ -85,26 +85,11 @@ function through(start: string, end: string): string {
   return between(start, end) + end
 }
 
-interface TopologyFixture {
-  dismissed: Ref<boolean>
-  nodeLimit: Ref<number>
-  reload: (reset?: boolean) => Promise<void>
-  showMoreNodes: () => Promise<void>
-  onTimeUpdate: () => void
-  mounted: Array<() => void>
-  pollCallbacks: Array<() => unknown>
-  appStore: { liveIntervalSeconds: number; freshApiTimeParams: ReturnType<typeof vi.fn> }
-  fetchGraph: ReturnType<typeof vi.fn>
-  fetchDevices: ReturnType<typeof vi.fn>
-  /** Evaluate a real template event expression with Vue-style ref unwrapping. */
-  evaluate: (expression: string) => unknown
-}
-
-function loadRealTopologyScript(): TopologyFixture {
+function loadRealTopologyScript() {
   const body = [
     between('const DEFAULT_NODE_LIMIT', 'onMounted(() => {'),
     through('onMounted(() => {', '\n})'),
-    through('usePolling(', '\n'),
+    between('const liveModeEnabled = computed', 'watch(\n  () => appStore.liveIntervalSeconds'),
     through('watch(\n  () => appStore.liveIntervalSeconds', '\n)'),
     through('function onTimeUpdate', '\n}'),
   ].join('\n\n')
@@ -117,33 +102,48 @@ function loadRealTopologyScript(): TopologyFixture {
   const fetchGraph = vi.fn().mockResolvedValue(undefined)
   const fetchDevices = vi.fn().mockResolvedValue(undefined)
   const appStore = reactive({
+    liveMode: false,
     liveIntervalSeconds: 30,
     freshApiTimeParams: vi.fn(() => ({ start: '2026-12-01T00:00:00Z', stop: '2026-12-02T00:00:00Z' })),
   })
-  const topologyStore = { fetchGraph }
+  type Graph = { nodes: unknown[]; edges: unknown[] }
+  const topologyStore = reactive({ fetchGraph, graph: null as Graph | null, error: null as string | null, isLoading: false,
+    handleTopologyUpdate(graph: Graph) { this.graph = graph },
+  })
+  const subscriptions: { topic: string; enabled: Ref<boolean>; onEvent: (topic: string, graph: Graph) => void }[] = []
   const devicesStore = { fetchDevices }
 
   const factory = new Function(
     'ref',
+    'computed',
+    'shallowRef',
+    'toRaw',
     'onMounted',
     'usePolling',
     'watch',
     'appStore',
     'topologyStore',
     'devicesStore',
-    'liveModeEnabled',
-    `${js}\nreturn { topologyNoticeDismissed, nodeLimit, reload, showMoreNodes, onTimeUpdate }`,
+    'useSse',
+    `${js}\nreturn { topologyNoticeDismissed, nodeLimit, reload, showMoreNodes, onTimeUpdate, showGraphLoading, showGraphFailure, showStaleGraphNotice, graphFailureMessage }`,
   )
   const exposed = factory(
     ref,
+    computed,
+    shallowRef,
+    toRaw,
     (cb: () => void) => mounted.push(cb),
     (cb: () => unknown) => pollCallbacks.push(cb),
     watch,
     appStore,
     topologyStore,
     devicesStore,
-    ref(true),
+    (topic: string, options: Omit<(typeof subscriptions)[number], 'topic'>) => subscriptions.push({ topic, ...options }),
   ) as {
+    showGraphLoading: Ref<boolean>
+    showGraphFailure: Ref<boolean>
+    showStaleGraphNotice: Ref<boolean>
+    graphFailureMessage: Ref<string | null>
     topologyNoticeDismissed: Ref<boolean>
     nodeLimit: Ref<number>
     reload: (reset?: boolean) => Promise<void>
@@ -180,6 +180,7 @@ function loadRealTopologyScript(): TopologyFixture {
   ) => unknown
 
   return {
+    ...exposed, topologyStore, subscriptions, setLiveMode: (enabled: boolean) => { appStore.liveMode = enabled },
     dismissed: exposed.topologyNoticeDismissed,
     nodeLimit: exposed.nodeLimit,
     reload: exposed.reload,
@@ -324,5 +325,68 @@ describe('topology.vue real source: truncation notice dismissal', () => {
     await fx.reload()
     expect(fx.fetchGraph).toHaveBeenCalledTimes(2)
     expect(fx.dismissed.value).toBe(true)
+  })
+})
+
+
+describe('topology.vue real source: graph request lifecycle', () => {
+  it('distinguishes first timeout from a successful empty response even after dismissal', async () => {
+    const fx = loadRealTopologyScript()
+    const failure = allElements.find((node) => attr(node, 'data-testid') === 'topology-load-failed')!
+    const canvas = allElements.find((node) => node.tag === 'TopologyNetworkGraph')!
+    expect(directive(failure, 'if')).toBe('showGraphFailure')
+    expect(canvas.props?.some((prop) => prop.type === DIRECTIVE && prop.name === 'else')).toBe(true)
+    expect(fx.showGraphLoading.value).toBe(true)
+    fx.fetchGraph.mockImplementationOnce(async () => { fx.topologyStore.error = 'Timed out' })
+    await fx.reload()
+    fx.topologyStore.error = null
+    expect(fx.showGraphLoading.value).toBe(false)
+    expect(fx.showGraphFailure.value).toBe(true)
+    expect(fx.graphFailureMessage.value).toBe('Timed out')
+    fx.fetchGraph.mockImplementationOnce(async () => { fx.topologyStore.graph = { nodes: [], edges: [] } })
+    await fx.reload()
+    expect(fx.showGraphFailure.value).toBe(false)
+    expect(fx.showStaleGraphNotice.value).toBe(false)
+    expect(fx.topologyStore.graph).toEqual({ nodes: [], edges: [] })
+  })
+
+  it('keeps stale state for the same graph, and clears it for a fresh graph from the live-only subscription', async () => {
+    const fx = loadRealTopologyScript()
+    expect(fx.subscriptions).toHaveLength(1)
+    const sub = fx.subscriptions[0]!
+    expect(sub.topic).toBe('topology')
+    expect(sub.enabled.value).toBe(false)
+    const earlier = { nodes: [{ id: 'retained' }], edges: [] }
+    fx.topologyStore.graph = earlier
+    fx.fetchGraph.mockImplementationOnce(async () => { fx.topologyStore.error = 'Timed out' })
+    await fx.reload()
+    expect(fx.showGraphFailure.value).toBe(false)
+    expect(fx.showStaleGraphNotice.value).toBe(true)
+    fx.setLiveMode(true)
+    expect(sub.enabled.value).toBe(true)
+    sub.onEvent('topology', earlier)
+    expect(fx.showStaleGraphNotice.value).toBe(true)
+    sub.onEvent('topology', { ...earlier })
+    expect(fx.showStaleGraphNotice.value).toBe(false)
+  })
+
+  it('serializes rapid reloads and reads only the latest queued window', async () => {
+    const fx = loadRealTopologyScript()
+    let settle!: () => void
+    fx.fetchGraph.mockImplementationOnce(() => new Promise<void>((resolve) => { settle = resolve }))
+    const first = fx.reload()
+    fx.appStore.freshApiTimeParams.mockReturnValue({ start: 'middle-start', stop: 'middle-stop' })
+    const middle = fx.reload()
+    fx.appStore.freshApiTimeParams.mockReturnValue({ start: '2026-12-03T00:00:00Z', stop: '2026-12-04T00:00:00Z' })
+    const last = fx.showMoreNodes()
+    expect(fx.fetchGraph).toHaveBeenCalledTimes(1)
+    expect(fx.showGraphLoading.value).toBe(true)
+    settle()
+    await Promise.all([first, middle, last])
+    expect(fx.fetchGraph.mock.calls).toEqual([
+      ['2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 100],
+      ['2026-12-03T00:00:00Z', '2026-12-04T00:00:00Z', 300],
+    ])
+    expect(fx.showGraphLoading.value).toBe(false)
   })
 })

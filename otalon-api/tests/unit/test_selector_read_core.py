@@ -215,10 +215,12 @@ def test_alarm_scope_default_first50_and_explicit_scope_are_distinct() -> None:
 
     assert repository.query_selector_alarm_scope(START, STOP, ["id-1", "id-2"]) == []
     explicit_sql, explicit_params = executions[-1]
-    assert "id = ANY(%(group_ids)s::text[])" in explicit_sql
+    assert "replace(id, '-', '') = ANY(%(group_ids)s::text[])" in explicit_sql
+    assert "start_timestamp <= %(stop)s AND end_timestamp >= %(start)s" in explicit_sql
+    assert "LIMIT" not in explicit_sql
     assert "ORDER BY start_timestamp DESC, id ASC" in explicit_sql
     assert "uuid" not in explicit_sql.lower()
-    assert explicit_params["group_ids"] == ["id-1", "id-2"]
+    assert explicit_params == {"start": START, "stop": STOP, "group_ids": ["id1", "id2"]}
     before = len(executions)
     assert repository.query_selector_alarm_scope(START, STOP, []) == []
     assert len(executions) == before

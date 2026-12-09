@@ -183,12 +183,20 @@
         />
       </q-toolbar>
 
-      <q-banner v-if="staleDeviceCount > 0" dense class="bg-grey-3 text-dark q-mb-sm">
+      <q-banner
+        v-if="staleDeviceCount > 0 || unknownTrafficCount > 0 || trafficPresenceError || trafficPresenceLoading"
+        dense
+        class="bg-grey-3 text-dark q-mb-sm"
+      >
         <template #avatar>
-          <q-icon name="history" />
+          <q-icon :name="trafficPresenceError ? 'warning' : 'history'" />
         </template>
-        {{ staleDeviceCount }} of {{ timeFilteredDevices.length }} assets were not seen in the selected time window.
-        They stay listed and are dimmed.
+        {{ staleDeviceCount }} assets had no packets in the selected window; {{ unknownTrafficCount }} have unknown traffic
+        presence. Assets stay listed.{{ trafficPresenceLoading ? ' Checking packet history…' : '' }}
+        <span v-if="staleDeviceCount === 0 && unknownTrafficCount === 0 && !trafficPresenceError && trafficPresenceLoading">
+          Current results are pending; traffic presence is unknown until the check completes.
+        </span>
+        <span v-if="trafficPresenceError"> {{ trafficPresenceError }}</span>
       </q-banner>
 
       <DeviceTable
@@ -274,8 +282,9 @@ import { useApi } from '~/composables/useApi'
 import { useSse } from '~/composables/useSse'
 import { useJobNotificationsStore } from '~/stores/jobNotificationsStore'
 import type { ScanItem } from '~/types/scans'
-import type { DeviceItem, ServiceObservationItem, TopologyGraphResponse } from '~/types/api'
+import type { DeviceItem, InventoryTrafficPresenceResponse, ServiceObservationItem, TopologyGraphResponse } from '~/types/api'
 import { isLookupEligible } from '~/utils/device'
+import { buildInventoryTrafficPresence, inventoryMacs } from '~/utils/inventory-presence'
 import type { ColumnDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
 import { provideChatContext } from '~/composables/useChatContext'
 import { buildAssetsContribution } from '~/utils/chatContext'
@@ -359,6 +368,13 @@ const vendorFilter = ref<string>('All vendors')
  * it goes completely empty (UI-121).
  */
 const timeRange = ref(appStore.freshApiTimeParams())
+const trafficPresenceResponse = ref<InventoryTrafficPresenceResponse | null>(null)
+const trafficPresenceWindow = ref<{ start: string; stop: string } | null>(null)
+const trafficPresenceLoading = ref(false)
+const trafficPresenceError = ref<string | null>(null)
+const trafficRefreshRevision = ref(0)
+let trafficPresenceRequestToken = 0
+let refreshingInventory = false
 
 /**
  * Re-read the time window from the store (which always returns a fresh
@@ -583,8 +599,14 @@ function onScanStarted(scanId: string): void {
  * without a close/reopen cycle.
  */
 async function refreshDevices(): Promise<void> {
+  refreshingInventory = true
   applyTimeWindow()
-  await devicesStore.fetchDevices()
+  try {
+    await devicesStore.fetchDevices()
+  } finally {
+    refreshingInventory = false
+  }
+  trafficRefreshRevision.value += 1
   if (detailDialogOpen.value && selectedDevice.value) {
     const updated = devicesStore.devices.find((d) => d.id === selectedDevice.value!.id) ?? null
     if (updated) {
@@ -662,37 +684,104 @@ const filteredDevices = computed<DeviceItem[]>(() => {
   })
 })
 
-function latestDeviceTimestamp(device: DeviceItem): number | null {
-  const timestamps = [device.last_scan_at, ...device.interfaces.map((iface) => iface.last_scan_at)]
-    .filter((timestamp): timestamp is string => Boolean(timestamp))
-    .map((timestamp) => new Date(timestamp).getTime())
-    .filter((timestamp) => Number.isFinite(timestamp))
-  return timestamps.length > 0 ? Math.max(...timestamps) : null
+async function refreshTrafficPresence(): Promise<void> {
+  const requestToken = ++trafficPresenceRequestToken
+  const window = { start: timeRange.value.start, stop: timeRange.value.stop }
+  trafficPresenceResponse.value = null
+  trafficPresenceWindow.value = window
+  trafficPresenceError.value = null
+  trafficPresenceLoading.value = true
+  const macs = inventoryMacs(devicesStore.devices)
+  if (macs.length === 0) {
+    trafficPresenceResponse.value = { ...window, present_macs: [], checked_macs: [] }
+    trafficPresenceLoading.value = false
+    return
+  }
+
+  const present = new Set<string>()
+  const checked = new Set<string>()
+  try {
+    for (let offset = 0; offset < macs.length; offset += 250) {
+      const params = new URLSearchParams({ start: window.start, stop: window.stop })
+      for (const mac of macs.slice(offset, offset + 250)) params.append('macs', mac)
+      const chunk = await api.get<InventoryTrafficPresenceResponse>(
+        `/api/v1/topology/traffic-presence?${params.toString()}`,
+        undefined,
+        { retry: 0 },
+      )
+      if (requestToken !== trafficPresenceRequestToken) return
+      if (
+        chunk.start !== window.start ||
+        chunk.stop !== window.stop ||
+        !Array.isArray(chunk.present_macs) ||
+        !Array.isArray(chunk.checked_macs) ||
+        chunk.checked_macs.some((mac) => typeof mac !== 'string') ||
+        chunk.present_macs.some((mac) => typeof mac !== 'string')
+      ) {
+        throw new Error('Invalid packet-presence response')
+      }
+      const returnedChecked = new Set(chunk.checked_macs.map((mac) => mac.toLowerCase()))
+      const requestedChunk = macs.slice(offset, offset + 250)
+      if (
+        returnedChecked.size !== requestedChunk.length ||
+        requestedChunk.some((mac) => !returnedChecked.has(mac)) ||
+        chunk.present_macs.some((mac) => !returnedChecked.has(mac.toLowerCase()))
+      ) {
+        throw new Error('Incomplete packet-presence response')
+      }
+      for (const mac of chunk.checked_macs) checked.add(mac.toLowerCase())
+      for (const mac of chunk.present_macs) present.add(mac.toLowerCase())
+    }
+    if (requestToken !== trafficPresenceRequestToken) return
+    trafficPresenceResponse.value = {
+      ...window,
+      present_macs: [...present].sort(),
+      checked_macs: [...checked].sort(),
+    }
+  } catch {
+    if (requestToken === trafficPresenceRequestToken) {
+      trafficPresenceError.value = 'Packet history could not be checked; traffic presence is unknown.'
+    }
+  } finally {
+    if (requestToken === trafficPresenceRequestToken) trafficPresenceLoading.value = false
+  }
 }
 
+watch(
+  () => [
+    inventoryMacs(devicesStore.devices).join(','),
+    timeRange.value.start,
+    timeRange.value.stop,
+    trafficRefreshRevision.value,
+  ],
+  () => {
+    if (!refreshingInventory) void refreshTrafficPresence()
+  },
+  { flush: 'sync' },
+)
+
 /**
- * Devices annotated with whether they were seen inside the selected window.
- *
- * The time window used to REMOVE devices outside it. On an asset inventory
- * that is actively misleading: a device absent from the list reads as "we do
- * not know about this device", when the truth is only "not seen in this
- * window". Devices are therefore always listed and merely marked stale, so
- * the inventory stays complete while the recency signal is preserved
- * (audit UI-04).
+ * Keep every inventory asset listed and annotate only packet evidence from
+ * the selected half-open window. Scan recency is not traffic evidence.
  */
 const timeFilteredDevices = computed<DeviceItem[]>(() => {
-  const start = new Date(timeRange.value.start).getTime()
-  const stop = new Date(timeRange.value.stop).getTime()
+  const states = buildInventoryTrafficPresence(
+    devicesStore.devices,
+    trafficPresenceResponse.value,
+    timeRange.value,
+  )
   return filteredDevices.value.map((device) => {
-    const timestamp = latestDeviceTimestamp(device)
-    const inWindow = timestamp !== null && timestamp >= start && timestamp <= stop
-    return { ...device, _outsideTimeWindow: !inWindow }
+    const state = states.get(device.id) ?? 'unknown'
+    return { ...device, _trafficPresence: state, _outsideTimeWindow: state === 'absent' }
   })
 })
 
-/** Number of listed devices not seen within the selected time window. */
+/** Number of loaded inventory assets with successful, complete packet absence evidence. */
 const staleDeviceCount = computed<number>(
   () => timeFilteredDevices.value.filter((device) => device._outsideTimeWindow).length,
+)
+const unknownTrafficCount = computed<number>(
+  () => timeFilteredDevices.value.filter((device) => device._trafficPresence === 'unknown').length,
 )
 
 function onTimeUpdate(): void {
@@ -715,8 +804,14 @@ function onSelectDevice(device: DeviceItem): void {
 }
 
 async function reload(): Promise<void> {
+  refreshingInventory = true
   applyTimeWindow()
-  await devicesStore.fetchDevices()
+  try {
+    await devicesStore.fetchDevices()
+  } finally {
+    refreshingInventory = false
+  }
+  trafficRefreshRevision.value += 1
 }
 
 /**

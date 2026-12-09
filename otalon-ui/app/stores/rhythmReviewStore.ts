@@ -95,11 +95,24 @@ export interface RhythmReviewState {
   history: FrequencyHistoryRecord[]
   events: FrequencyEventRecord[]
   eventsTruncated: boolean
+  eventsError: string | null
   loading: boolean
   error: string | null
+  profileLoading: boolean
+  profileError: string | null
   historyLoading: boolean
   eventsLoading: boolean
   fleetSeq: number
+  fleetQueryKey: string | null
+  profileSeq: number
+  /** Monotonic count of successful (non-superseded) profile completions. */
+  profileCompletionSeq: number
+  profileResult: {
+    requestSeq: number
+    completionSeq: number
+    queryKey: string
+    profile: FrequencyProfileResponse
+  } | null
   historySeq: number
   eventsSeq: number
 }
@@ -118,11 +131,18 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
     history: [],
     events: [],
     eventsTruncated: false,
+    eventsError: null,
     loading: false,
     error: null,
+    profileLoading: false,
+    profileError: null,
     historyLoading: false,
     eventsLoading: false,
     fleetSeq: 0,
+    fleetQueryKey: null,
+    profileSeq: 0,
+    profileCompletionSeq: 0,
+    profileResult: null,
     historySeq: 0,
     eventsSeq: 0,
   }),
@@ -154,11 +174,21 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
      * in the list so the operator can see the series exists.
      *
      * @param module - Detection module to review, or null for all modules.
-     */
-    async loadFleet(module: RhythmModuleFilter = 'conn', since?: string): Promise<void> {
+    */
+    async loadFleet(module: RhythmModuleFilter = 'conn', since?: string, until?: string): Promise<void> {
       const seq = ++this.fleetSeq
+      const queryKey = JSON.stringify([module, since ?? null, until ?? null])
+      const queryChanged = queryKey !== this.fleetQueryKey
+      const startCompletionSeq = this.profileCompletionSeq
+      if (queryChanged) {
+        this.profileSeq += 1
+        this.profileLoading = false
+        this.profiles = []
+      }
+      this.fleetQueryKey = queryKey
       this.loading = true
       this.error = null
+      this.profileError = null
       try {
         const modules: RhythmModule[] = module ? [module] : ['conn', 'mac_traffic', 'proto_traffic']
         const responses = await Promise.all(
@@ -166,12 +196,26 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
             useApi().get<FrequencyProfileListResponse>('/api/v1/frequency/profiles', {
               module: requestedModule,
               ...(since ? { since } : {}),
+              ...(until ? { until } : {}),
             }),
           ),
         )
         if (seq !== this.fleetSeq) return
         this.module = module
-        this.profiles = responses.flatMap((response) => response.data ?? [])
+        const profiles = responses.flatMap((response) => response.data ?? [])
+        const profileResult = this.profileResult
+        if (
+          profileResult &&
+          profileResult.completionSeq > startCompletionSeq &&
+          profileResult.queryKey === queryKey
+        ) {
+          const refreshed = profileResult.profile
+          const index = profiles.findIndex(
+            (profile) => profile.module === refreshed.module && profile.series_id === refreshed.series_id,
+          )
+          if (index >= 0) profiles.splice(index, 1, refreshed)
+        }
+        this.profiles = profiles
       } catch (error: unknown) {
         if (seq !== this.fleetSeq) return
         this.profiles = []
@@ -195,18 +239,35 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
       module: RhythmModule,
       seriesId: string,
       since?: string,
+      until?: string,
     ): Promise<FrequencyProfileResponse | null> {
+      const seq = ++this.profileSeq
+      this.profileLoading = true
+      this.profileError = null
       try {
         const profile = await useApi().get<FrequencyProfileResponse>('/api/v1/frequency/profile', {
           uci: seriesId,
           module,
           ...(since ? { since } : {}),
+          ...(until ? { until } : {}),
         })
+        if (seq !== this.profileSeq) return null
         const index = this.profiles.findIndex((entry) => entry.module === module && entry.series_id === seriesId)
         if (index >= 0) this.profiles.splice(index, 1, profile)
+        const completionSeq = ++this.profileCompletionSeq
+        this.profileResult = {
+          requestSeq: seq,
+          completionSeq,
+          queryKey: JSON.stringify([module, since ?? null, until ?? null]),
+          profile,
+        }
         return profile
       } catch {
+        if (seq !== this.profileSeq) return null
+        this.profileError = 'Cadence profile could not be refreshed'
         return null
+      } finally {
+        if (seq === this.profileSeq) this.profileLoading = false
       }
     },
 
@@ -318,23 +379,26 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
     /**
      * Load the rhythm anomaly episodes backing the drawer's timeline.
      *
-     * `since` is deliberately optional: the "All" range has no lower
-     * bound, and the API caps the response by `limit` either way, so an
-     * unbounded timeline is expressible without an unbounded response.
+     * Both bounds are optional: "All" has no time limits, and the API
+     * caps the response by `limit` either way.
      * An empty list is the normal outcome for a series that never
      * deviated from its cadence, not an error.
      *
      * @param module - Detection module.
      * @param seriesId - Series identifier.
      * @param since - Optional inclusive window start.
+     * @param until - Optional exclusive window end.
      */
-    async loadEvents(module: RhythmModule, seriesId: string, since?: string): Promise<void> {
+    async loadEvents(module: RhythmModule, seriesId: string, since?: string, until?: string): Promise<void> {
       const seq = ++this.eventsSeq
       this.eventsLoading = true
+      this.eventsError = null
+      this.events = []
+      this.eventsTruncated = false
       try {
         const response = await useApi().get<FrequencyEventsResponse>(
           `/api/v1/frequency/${seriesPathSegment(seriesId)}/events`,
-          { module, uci: seriesId, ...(since ? { since } : {}) },
+          { module, uci: seriesId, ...(since ? { since } : {}), ...(until ? { until } : {}) },
         )
         if (seq !== this.eventsSeq) return
         this.events = response.data ?? []
@@ -343,6 +407,7 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
         if (seq !== this.eventsSeq) return
         this.events = []
         this.eventsTruncated = false
+        this.eventsError = 'Cadence events could not be loaded'
       } finally {
         if (seq === this.eventsSeq) this.eventsLoading = false
       }
@@ -355,6 +420,7 @@ export const useRhythmReviewStore = defineStore('rhythmReview', {
       this.eventsSeq += 1
       this.events = []
       this.eventsTruncated = false
+      this.eventsError = null
       this.eventsLoading = false
     },
   },

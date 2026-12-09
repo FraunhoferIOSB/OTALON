@@ -67,6 +67,15 @@ streaming the whole table into the drawer.
 """
 
 
+def _validate_read_window(since: datetime | None, until: datetime | None) -> None:
+    """Reject naive or empty/reversed explicit read intervals before querying."""
+    for value in (since, until):
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise HTTPException(status_code=422, detail="since and until must be timezone-aware")
+    if since is not None and until is not None and since >= until:
+        raise HTTPException(status_code=422, detail="since must be before until")
+
+
 def _validate_module(module: str) -> None:
     """Reject modules the frequency monitor does not profile.
 
@@ -88,6 +97,7 @@ async def get_frequency_profile(
     uci: str = Query(max_length=MAX_SERIES_ID_LENGTH),
     module: str = Query(default="conn", max_length=64),
     since: datetime | None = Query(default=None, description="Inclusive absence-history window start"),
+    until: datetime | None = Query(default=None, description="Exclusive anomaly-history window end"),
     service: FrequencyService = Depends(get_frequency_service),
 ) -> FrequencyProfileResponse:
     """Return the frequency profile and rhythm state for one series.
@@ -106,11 +116,14 @@ async def get_frequency_profile(
         The profile response for the requested series.
     """
     _validate_module(module)
+    _validate_read_window(since, until)
     if not uci:
         raise HTTPException(status_code=400, detail="uci must not be empty")
 
     try:
-        return await service.get_profile(module=module, series_id=uci, since=since)
+        if until is None:
+            return await service.get_profile(module=module, series_id=uci, since=since)
+        return await service.get_profile(module=module, series_id=uci, since=since, until=until)
     except asyncio.TimeoutError as exc:
         logger.error("get_frequency_profile timed out for uci={}: {}", uci, exc)
         raise HTTPException(status_code=504, detail="Frequency profile query timed out") from exc
@@ -127,6 +140,7 @@ async def list_frequency_profiles(
     module: str = Query(default="conn", max_length=64),
     uci: list[str] | None = Query(default=None, max_length=MAX_SERIES_FILTER),
     since: datetime | None = Query(default=None, description="Inclusive absence-history window start"),
+    until: datetime | None = Query(default=None, description="Exclusive anomaly-history window end"),
     service: FrequencyService = Depends(get_frequency_service),
 ) -> FrequencyProfileListResponse:
     """List frequency profiles for a module, optionally filtered by series.
@@ -141,9 +155,13 @@ async def list_frequency_profiles(
         Envelope with one entry per profile.
     """
     _validate_module(module)
+    _validate_read_window(since, until)
 
     try:
-        data = await service.list_profiles(module=module, series_ids=uci, since=since)
+        if until is None:
+            data = await service.list_profiles(module=module, series_ids=uci, since=since)
+        else:
+            data = await service.list_profiles(module=module, series_ids=uci, since=since, until=until)
     except asyncio.TimeoutError as exc:
         logger.error("list_frequency_profiles timed out for module={}: {}", module, exc)
         raise HTTPException(status_code=504, detail="Frequency profile query timed out") from exc
@@ -335,6 +353,7 @@ async def get_frequency_events(
     ),
     since: datetime | None = Query(default=None, description="Inclusive event-window start; omit for all history"),
     limit: int = Query(default=50, ge=1, le=MAX_EVENT_LIMIT),
+    until: datetime | None = Query(default=None, description="Exclusive event-window end"),
     service: FrequencyService = Depends(get_frequency_service),
     _operator: Any = Depends(require_operator_api_key),
 ) -> FrequencyEventsResponse:
@@ -349,9 +368,11 @@ async def get_frequency_events(
         series_id: Series identifier path segment.
         module: Detection module name.
         uci: Authoritative series identifier, used when it contains '/'.
-        since: Inclusive lower bound on ``start_ts``; omitted means all
-            persisted history, still bounded by ``limit``.
+        since: Inclusive lower bound on ``start_ts``; omitted leaves the
+            lower end unbounded.
         limit: Maximum number of episodes.
+        until: Exclusive upper bound on ``start_ts``; omitted leaves the
+            upper end unbounded.
         service: Injected frequency service.
         _operator: Enforced operator authorization.
 
@@ -359,9 +380,12 @@ async def get_frequency_events(
         The per-series anomaly episodes, newest first.
     """
     _validate_module(module)
+    _validate_read_window(since, until)
     resolved = _resolve_series(series_id, uci)
     try:
-        return await service.get_events(module=module, series_id=resolved, since=since, limit=limit)
+        if until is None:
+            return await service.get_events(module=module, series_id=resolved, since=since, limit=limit)
+        return await service.get_events(module=module, series_id=resolved, since=since, limit=limit, until=until)
     except asyncio.TimeoutError as exc:
         logger.error("get_frequency_events timed out for series={}: {}", resolved, exc)
         raise HTTPException(status_code=504, detail="Frequency event query timed out") from exc

@@ -147,14 +147,14 @@ class _FakeConnection:
         return _FakeCursor(self.log, name)
 
 
-def _topology_repo(log: _TopologyLog) -> PostgresRepository:
+def _topology_repo(log: _TopologyLog, connection_type: type[_FakeConnection] = _FakeConnection) -> PostgresRepository:
     from contextlib import contextmanager
 
     repo = PostgresRepository.__new__(PostgresRepository)
 
     @contextmanager
     def connection() -> Any:
-        yield _FakeConnection(log)
+        yield connection_type(log)
 
     repo.connection = connection  # type: ignore[method-assign]
     return repo
@@ -169,12 +169,14 @@ def test_topology_candidates_run_one_scoped_union_statement_through_one_named_cu
     batches = list(repo.iter_topology_candidate_devices(ips, macs))
 
     assert [len(rows) for rows, _interfaces in batches] == [250, 250, 100]
-    candidate = [entry for entry in log.executions if "JOIN devices" in entry[1]]
+    candidate = [entry for entry in log.executions if "FROM devices d WHERE d.id IN (" in entry[1]]
     # 560 keys > 250, yet exactly one candidate statement: no per-chunk repetition.
     assert len(candidate) == 1
     name, statement, params = candidate[0]
     assert name is not None and log.named == [name]
-    assert statement.count("unnest(") == 2 and "UNION" in statement
+    # One membership semijoin: no UNNEST key joins and no UNION expansion.
+    assert "unnest(" not in statement and "UNION" not in statement and "JOIN" not in statement
+    assert statement.count("= ANY(%s::text[])") == 2
     assert "ORDER BY d.id ASC" in statement and "LIMIT" not in statement
     assert "EXISTS (SELECT 1 FROM network_interfaces" not in statement
     assert sorted(len(value) for value in params) == [260, 300]
@@ -197,6 +199,167 @@ def test_topology_candidate_early_close_closes_named_cursor() -> None:
 
     assert log.closed_named == log.named and len(log.named) == 1
     assert log.served == 250
+
+
+_IP_EXPR = (
+    "(CASE WHEN masklen(ni.ipv4_address) = 32 THEN host(ni.ipv4_address) "
+    "ELSE ni.ipv4_address::text END) = ANY(%s::text[])"
+)
+_MAC_EXPR = (
+    "lower(replace(regexp_replace(COALESCE(ni.mac_address, ''), "
+    "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = ANY(%s::text[])"
+)
+_SEMIJOIN_HEAD = "SELECT d.* FROM devices d WHERE d.id IN (SELECT ni.device_id FROM network_interfaces ni WHERE "
+_SEMIJOIN_TAIL = ") ORDER BY d.id ASC"
+
+
+def _candidate_statement(log: _TopologyLog) -> tuple[str | None, str, Any]:
+    candidate = [entry for entry in log.executions if entry[1].startswith("SELECT d.* FROM devices d")]
+    assert len(candidate) == 1
+    return candidate[0]
+
+
+def test_topology_candidate_ip_only_uses_single_membership_semijoin_with_exact_ip_expression() -> None:
+    log = _TopologyLog(total=3)
+    repo = _topology_repo(log)
+
+    # Duplicates collapse and empty keys drop; sorted; IPs are NOT stripped (unchanged rule).
+    list(repo.iter_topology_candidate_devices(["10.0.0.2", "10.0.0.1", "10.0.0.2", ""], []))
+
+    _name, statement, params = _candidate_statement(log)
+    assert statement == _SEMIJOIN_HEAD + _IP_EXPR + _SEMIJOIN_TAIL
+    assert "lower(" not in statement and " OR " not in statement
+    assert params == (["10.0.0.1", "10.0.0.2"],)
+
+
+def test_topology_candidate_mac_only_normalizes_trim_case_dash_and_drops_blank_keys() -> None:
+    log = _TopologyLog(total=3)
+    repo = _topology_repo(log)
+
+    raw_macs: list[Any] = [" AA-BB-CC-00-00-02 ", "aa:bb:cc:00:00:01", "AA:BB:CC:00:00:01", "", "   ", None]
+    list(repo.iter_topology_candidate_devices([], raw_macs))
+
+    _name, statement, params = _candidate_statement(log)
+    assert statement == _SEMIJOIN_HEAD + _MAC_EXPR + _SEMIJOIN_TAIL
+    assert "host(" not in statement and " OR " not in statement
+    assert params == (["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"],)
+
+
+def test_topology_candidate_combined_keys_share_one_semijoin_ip_then_mac_params() -> None:
+    log = _TopologyLog(total=3)
+    repo = _topology_repo(log)
+
+    list(repo.iter_topology_candidate_devices(["10.0.0.1"], ["AA-BB-CC-00-00-01"]))
+
+    _name, statement, params = _candidate_statement(log)
+    assert statement == _SEMIJOIN_HEAD + _IP_EXPR + " OR " + _MAC_EXPR + _SEMIJOIN_TAIL
+    assert statement.count("network_interfaces") == 1 and statement.count("devices") == 1
+    assert statement.count("%s") == 2
+    assert params == (["10.0.0.1"], ["aa:bb:cc:00:00:01"])
+
+
+def test_topology_candidate_without_usable_keys_opens_no_connection_or_statement() -> None:
+    log = _TopologyLog(total=3)
+    repo = _topology_repo(log)
+
+    assert list(repo.iter_topology_candidate_devices([], [])) == []
+    assert list(repo.iter_topology_candidate_devices([""], ["", "  "])) == []
+
+    assert log.executions == [] and log.named == [] and log.fetch_sizes == []
+
+
+class _ScriptedLog(_TopologyLog):
+    def __init__(self, total: int, *, fail_interfaces: bool = False, fail_candidate: bool = False) -> None:
+        super().__init__(total)
+        self.fail_interfaces = fail_interfaces
+        self.fail_candidate = fail_candidate
+
+
+class _ScriptedCursor(_FakeCursor):
+    def execute(self, query: str, params: Any = None) -> None:
+        super().execute(query, params)
+        log = self.log
+        assert isinstance(log, _ScriptedLog)
+        if log.fail_candidate and self.cursor_name is not None:
+            raise RuntimeError("candidate statement failed")
+        if log.fail_interfaces and "FROM network_interfaces WHERE device_id" in str(query):
+            raise RuntimeError("interface read failed")
+
+
+class _ScriptedConnection(_FakeConnection):
+    def cursor(self, name: str | None = None, **_kwargs: Any) -> _FakeCursor:
+        if name is not None:
+            self.log.named.append(name)
+        return _ScriptedCursor(self.log, name)
+
+
+def test_topology_candidate_batches_keep_id_order_no_duplicates_and_ordered_interface_hydration() -> None:
+    log = _TopologyLog(total=520)
+    repo = _topology_repo(log)
+
+    batches = list(repo.iter_topology_candidate_devices(["10.0.0.1"], ["aa:bb:cc:00:00:01"]))
+
+    ids = [row["id"] for rows, _interfaces in batches for row in rows]
+    assert ids == list(range(1, 521)) and len(ids) == len(set(ids))
+    assert [len(rows) for rows, _interfaces in batches] == [250, 250, 20]
+
+    statements = [(name, str(sql)) for name, sql, _params in log.executions]
+    assert statements[0] == (None, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    assert statements[1][0] is not None and statements[1][1].startswith("SELECT d.* FROM devices d")
+    hydration = [(name, sql) for name, sql in statements[2:]]
+    assert all(name is None for name, _sql in hydration)
+    # Per batch: savepoint, ordered interface read for exactly that batch's ids, release.
+    marker = "FROM network_interfaces WHERE device_id = ANY(%s) ORDER BY device_id ASC, id ASC"
+    assert [sql for _name, sql in hydration if marker in sql] == [hydration[1][1]] * 3
+    assert [sql for _name, sql in hydration if "SAVEPOINT" in sql] == [
+        "SAVEPOINT topology_interfaces",
+        "RELEASE SAVEPOINT topology_interfaces",
+    ] * 3
+    interface_params = [params for _name, sql, params in log.executions if marker in sql]
+    assert interface_params == [
+        (list(range(1, 251)),),
+        (list(range(251, 501)),),
+        (list(range(501, 521)),),
+    ]
+    for rows, interfaces in batches:
+        assert list(interfaces) == [row["id"] for row in rows]
+    assert log.fetch_sizes and set(log.fetch_sizes) == {250}
+
+
+def test_topology_candidate_interface_failure_recovers_via_savepoint_and_keeps_device_rows() -> None:
+    log = _ScriptedLog(total=300, fail_interfaces=True)
+    repo = _topology_repo(log, _ScriptedConnection)
+
+    batches = list(repo.iter_topology_candidate_devices(["10.0.0.1"], []))
+
+    assert [len(rows) for rows, _interfaces in batches] == [250, 50]
+    assert all(interfaces == {} for _rows, interfaces in batches)
+    sequence = [sql for name, sql, _params in log.executions if name is None and "network_interfaces" not in sql]
+    assert sequence == [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        "SAVEPOINT topology_interfaces",
+        "ROLLBACK TO SAVEPOINT topology_interfaces",
+        "RELEASE SAVEPOINT topology_interfaces",
+        "SAVEPOINT topology_interfaces",
+        "ROLLBACK TO SAVEPOINT topology_interfaces",
+        "RELEASE SAVEPOINT topology_interfaces",
+    ]
+    assert log.closed_named == log.named and len(log.named) == 1
+
+
+def test_topology_candidate_statement_failure_propagates_and_closes_named_cursor() -> None:
+    log = _ScriptedLog(total=10, fail_candidate=True)
+    repo = _topology_repo(log, _ScriptedConnection)
+
+    try:
+        list(repo.iter_topology_candidate_devices(["10.0.0.1"], []))
+    except RuntimeError as exc:
+        assert str(exc) == "candidate statement failed"
+    else:  # pragma: no cover - the failure must surface to the service's stream handler
+        raise AssertionError("candidate statement failure was swallowed")
+
+    assert log.closed_named == log.named and len(log.named) == 1
+    assert log.fetch_sizes == []
 
 
 def test_live_mac_page_pushes_selected_mac_predicate_before_count_and_keeps_original_id() -> None:
@@ -346,5 +509,7 @@ def test_topology_duplicate_alarm_patterns_do_not_repeat_identical_match_work(mo
     monkeypatch.setattr("otalon_api.services.topology_service.match_uci_pattern", matching)
     edges = {("1", "2"): {"ucis": ["one", "two"]}}
     TopologyService._mark_anomalies({}, {}, edges, {}, ["pattern-a", "pattern-a", "pattern-b"])
-    assert calls == [("pattern-a", "one"), ("pattern-a", "two"), ("pattern-b", "one"), ("pattern-b", "two")]
+    # Candidate indexing changes traversal order, not the unique pair set.
+    assert len(calls) == 4
+    assert set(calls) == {("pattern-a", "one"), ("pattern-a", "two"), ("pattern-b", "one"), ("pattern-b", "two")}
     assert edges[("1", "2")]["is_anomaly"] is False

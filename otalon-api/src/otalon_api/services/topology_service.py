@@ -503,17 +503,15 @@ class TopologyService:
         Returns:
             Sorted list of UCI strings.
         """
-        try:
-            start_str, stop_str = time_policy.ui_to_influx_query_range(start, stop)
-            return self._influx.list_ids_between(
-                measurement=self._settings.netcap_measurement,
-                id_tag=self._settings.netcap_id_tag,
-                start=start_str,
-                stop=stop_str,
-            )
-        except Exception as exc:
-            logger.error("_list_ucis_between failed: {}", exc)
-            return []
+        start_str, stop_str = time_policy.ui_to_influx_query_range(start, stop)
+        # An upstream failure is not an empty historical window.
+        return self._influx.list_ids_between(
+            measurement=self._settings.netcap_measurement,
+            id_tag=self._settings.netcap_id_tag,
+            start=start_str,
+            stop=stop_str,
+            raise_on_error=True,
+        )
 
     def _load_anomaly_sets(self, start: datetime, stop: datetime) -> tuple[dict[int, bool], list[str]]:
         """Load anomaly flags for nodes and edge patterns from PostgreSQL.
@@ -665,12 +663,59 @@ class TopologyService:
         # Identical alarm patterns have the same predicate; evaluate each once,
         # preserving first-occurrence order and all matching semantics.
         unique_patterns = tuple(dict.fromkeys(edge_patterns or []))
+        pattern_fields: list[tuple[str, ...]] = []
+        field_frequency: dict[tuple[int, str], int] = {}
+        fallback_pattern_indexes: list[int] = []
+        fallback_pattern_index_set: set[int] = set()
+
+        def raw_fields(value: str) -> tuple[str, ...]:
+            fields = value.split("/", 8)
+            fields.extend([""] * (9 - len(fields)))
+            return tuple(fields)
+
+        for pattern_index, pattern in enumerate(unique_patterns):
+            pattern_text = str(pattern)
+            fields = raw_fields(pattern_text)
+            pattern_fields.append(fields)
+
+            # Short patterns are accepted by the shared padded parser, but
+            # keep them on the compatibility path rather than indexing them.
+            if len(pattern_text.split("/", 8)) < 9:
+                fallback_pattern_indexes.append(pattern_index)
+                fallback_pattern_index_set.add(pattern_index)
+                continue
+
+            for field_index, value in enumerate(fields):
+                if value != "*":
+                    key = (field_index, value)
+                    field_frequency[key] = field_frequency.get(key, 0) + 1
+
+        anchor_buckets: dict[tuple[int, str], list[int]] = {}
+        for pattern_index, fields in enumerate(pattern_fields):
+            if pattern_index in fallback_pattern_index_set:
+                continue
+            anchors = [
+                (field_frequency[(field_index, value)], field_index, value)
+                for field_index, value in enumerate(fields)
+                if value != "*"
+            ]
+            if not anchors:
+                fallback_pattern_indexes.append(pattern_index)
+                fallback_pattern_index_set.add(pattern_index)
+                continue
+            _frequency, field_index, value = min(anchors)
+            anchor_buckets.setdefault((field_index, value), []).append(pattern_index)
+
         for key, entry in edges.items():
             has = False
-            ucis: list[str] = list(entry.get("ucis", []))
-            for pat in unique_patterns:
-                for u in ucis:
-                    if match_uci_pattern(str(pat), str(u)):
+            for u in entry.get("ucis", []):
+                uci_text = str(u)
+                uci_fields = raw_fields(uci_text)
+                candidates = list(fallback_pattern_indexes)
+                for field_index, value in enumerate(uci_fields):
+                    candidates.extend(anchor_buckets.get((field_index, value), ()))
+                for pattern_index in sorted(candidates):
+                    if match_uci_pattern(str(unique_patterns[pattern_index]), uci_text):
                         has = True
                         break
                 if has:

@@ -10,7 +10,7 @@ import ipaddress
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from loguru import logger
 
 from otalon_api.api.schemas.common import PaginationParams
@@ -23,9 +23,10 @@ from otalon_api.api.schemas.topology import (
     DeviceTypeOverrideResponse,
     SubnetProtocolsResponse,
 )
-from otalon_api.dependencies import get_postgres_repo, get_topology_service, require_api_key
+from otalon_api.dependencies import get_influx_repo, get_postgres_repo, get_topology_service, require_api_key
 from otalon_api.domain.topology.classification import VALID_DEVICE_TYPES
 from otalon_api.repositories.postgres_repo import PostgresRepository
+from otalon_api.services.inventory_presence_service import inventory_mac_presence, normalize_mac
 from otalon_api.services.topology_service import TopologyService  # noqa: F401  (used in handlers)
 
 router = APIRouter(prefix="/api/v1/topology", tags=["topology"])
@@ -133,6 +134,31 @@ async def get_subnet_protocols(
         raise HTTPException(status_code=500, detail="Failed to query subnet protocols") from exc
 
     return SubnetProtocolsResponse(**result)
+
+
+@router.get("/traffic-presence")
+def get_inventory_traffic_presence(
+    macs: list[str] = Query(...),
+    start: str = Query(...),
+    stop: str = Query(...),
+    influx_repo: Any = Depends(get_influx_repo),
+) -> dict[str, Any]:
+    """Check packet presence for selected inventory MACs in ``[start, stop)``."""
+    if not macs:
+        raise HTTPException(status_code=400, detail="at least one MAC address is required")
+    if len(macs) > 250:
+        raise HTTPException(status_code=400, detail="at most 250 MAC addresses may be requested")
+    normalized_macs = {normalized for mac in macs if (normalized := normalize_mac(mac)) is not None}
+    if len(normalized_macs) > 250:
+        raise HTTPException(status_code=400, detail="at most 250 unique MAC addresses may be requested")
+    try:
+        result = inventory_mac_presence(influx_repo, macs, start, stop)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error("get_inventory_traffic_presence failed: {}", exc)
+        raise HTTPException(status_code=500, detail="Failed to query traffic presence") from exc
+    return {key: result[key] for key in ("start", "stop", "present_macs", "checked_macs")}
 
 
 @router.get("/devices/{device_id}", response_model=DeviceItem)

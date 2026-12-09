@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import re
 from time import perf_counter
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
 import pandas as pd
 from influxdb_client_3 import InfluxDBClient3
@@ -191,6 +191,34 @@ def _validate_identifier(name: str) -> str:
     if not _IDENTIFIER_RE.match(name):
         raise ValueError(f"Invalid SQL identifier: {name!r}")
     return name
+
+
+def _selector_normalized_ctes(
+    measurement: str,
+    id_tag: str,
+    time_filter: str,
+    selected_fields: List[str],
+    active_nonzero: bool,
+) -> str:
+    """Build the shared normalized selector relation for pages and streams."""
+    quoted_measurement = f'"{measurement}"'
+    quoted_tag = f'"{id_tag}"'
+    if active_nonzero:
+        field_sums = [
+            f'COALESCE(SUM("{_validate_identifier(field)}"), 0) AS "{field}_sum"' for field in selected_fields
+        ]
+        total_expr = " + ".join(f'COALESCE("{field}_sum", 0)' for field in selected_fields)
+        return (
+            f"WITH aggregated AS (SELECT {quoted_tag} AS original_id, "
+            f"{', '.join(field_sums)} FROM {quoted_measurement} WHERE {time_filter} "
+            f"AND {quoted_tag} IS NOT NULL GROUP BY {quoted_tag}), "
+            f"normalized AS (SELECT DISTINCT TRIM(CAST(original_id AS VARCHAR)) AS series_id "
+            f"FROM aggregated WHERE ({total_expr}) > 0)"
+        )
+    return (
+        f"WITH normalized AS (SELECT DISTINCT TRIM(CAST({quoted_tag} AS VARCHAR)) AS series_id "
+        f"FROM {quoted_measurement} WHERE {time_filter} AND {quoted_tag} IS NOT NULL)"
+    )
 
 
 class SelectorDistinctPage:
@@ -409,28 +437,9 @@ class InfluxRepository:
             if any(not isinstance(value, str) or len(value) > 512 for value in metadata_match_mac_ids):
                 raise ValueError("metadata_match_mac_ids values must be strings of at most 512 characters")
             normalized_metadata_macs = list(dict.fromkeys(value.lower() for value in metadata_match_mac_ids if value))
-        quoted_measurement = f'"{measurement}"'
-        quoted_tag = f'"{id_tag}"'
         time_filter = f"time >= {_sql_quote(start_sql)} AND time <= {_sql_quote(stop_sql)}"
         active_nonzero = bool(nonzero and selected_fields)
-
-        if active_nonzero:
-            field_sums = [
-                f'COALESCE(SUM("{_validate_identifier(field)}"), 0) AS "{field}_sum"' for field in selected_fields
-            ]
-            total_expr = " + ".join(f'COALESCE("{field}_sum", 0)' for field in selected_fields)
-            ctes = (
-                f"WITH aggregated AS (SELECT {quoted_tag} AS original_id, "
-                f"{', '.join(field_sums)} FROM {quoted_measurement} WHERE {time_filter} "
-                f"AND {quoted_tag} IS NOT NULL GROUP BY {quoted_tag}), "
-                f"normalized AS (SELECT DISTINCT TRIM(CAST(original_id AS VARCHAR)) AS series_id "
-                f"FROM aggregated WHERE ({total_expr}) > 0)"
-            )
-        else:
-            ctes = (
-                f"WITH normalized AS (SELECT DISTINCT TRIM(CAST({quoted_tag} AS VARCHAR)) AS series_id "
-                f"FROM {quoted_measurement} WHERE {time_filter} AND {quoted_tag} IS NOT NULL)"
-            )
+        ctes = _selector_normalized_ctes(measurement, id_tag, time_filter, selected_fields, active_nonzero)
 
         predicates = ["series_id <> ''"]
         if q and normalized_metadata_macs is not None:
@@ -503,6 +512,187 @@ class InfluxRepository:
             offset=offset,
             has_more=offset + len(items) < total,
         )
+
+    def iter_selector_protocol_ids(
+        self,
+        *,
+        start: str,
+        stop: str,
+        nonzero: bool = False,
+        fields: Optional[List[str]] = None,
+    ) -> Iterator[List[str]]:
+        """Stream the normalized protocol selector relation in sorted batches.
+
+        The query shares the normalized CTE with ``query_selector_distinct_page``;
+        unlike that paginated method, the client reader stays open for one ordered
+        pass and is closed (or cancelled on early exit) by the iterator.
+        """
+        from datetime import datetime
+
+        from otalon_api.domain.netcap.models import PROTO_FEATURES
+        from otalon_api.domain.time.time_policy import ui_to_influx_query_range
+
+        measurement, id_tag = "proto_traffic", "protocol"
+        if not isinstance(start, str) or not isinstance(stop, str):
+            raise ValueError("start and stop must be ISO timestamp strings")
+        try:
+            start_value = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            stop_value = datetime.fromisoformat(stop.replace("Z", "+00:00"))
+            start_sql, stop_sql = ui_to_influx_query_range(start_value, stop_value)
+            start_timestamp = pd.Timestamp(start_sql)
+            stop_timestamp = pd.Timestamp(stop_sql)
+            if pd.isna(start_timestamp) or pd.isna(stop_timestamp) or start_timestamp >= stop_timestamp:
+                raise ValueError("Invalid selector time range")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid selector time range") from exc
+        if not isinstance(nonzero, bool):
+            raise ValueError("nonzero must be boolean")
+        if fields is not None and not isinstance(fields, list):
+            raise ValueError("fields must be a list of feature names")
+        selected_fields = list(fields or [])
+        if len(selected_fields) > 32 or any(
+            not isinstance(field, str) or field not in PROTO_FEATURES for field in selected_fields
+        ):
+            raise ValueError("Unsupported selector feature field")
+        selected_fields = list(dict.fromkeys(selected_fields))
+
+        time_filter = f"time >= {_sql_quote(start_sql)} AND time <= {_sql_quote(stop_sql)}"
+        ctes = _selector_normalized_ctes(
+            measurement,
+            id_tag,
+            time_filter,
+            selected_fields,
+            bool(nonzero and selected_fields),
+        )
+        query = f"{ctes}, eligible AS (SELECT series_id FROM normalized WHERE series_id <> '') "
+        query += "SELECT series_id FROM eligible ORDER BY series_id ASC"
+
+        def batches() -> Iterator[List[str]]:
+            reader = self._client.query(query, database=self.database, mode="reader")
+            exhausted = False
+            pending: List[str] = []
+            try:
+                reader_schema = getattr(reader, "schema", None)
+                reader_field_index = getattr(reader_schema, "get_field_index", None)
+                if not callable(reader_field_index) or reader_field_index("series_id") < 0:
+                    raise ValueError("Selector protocol stream returned an invalid result")
+                for record_batch in reader:
+                    schema = getattr(record_batch, "schema", None)
+                    get_field_index = getattr(schema, "get_field_index", None)
+                    if not callable(get_field_index):
+                        raise ValueError("Selector protocol stream returned an invalid result")
+                    column_index = get_field_index("series_id")
+                    if column_index < 0:
+                        raise ValueError("Selector protocol stream returned an invalid result")
+                    column = record_batch.column(column_index)
+                    for index in range(len(column)):
+                        value = column[index].as_py()
+                        if value is None:
+                            continue
+                        identity = str(value).strip()
+                        if not identity:
+                            continue
+                        pending.append(identity)
+                        if len(pending) == 250:
+                            yield pending
+                            pending = []
+                exhausted = True
+                if pending:
+                    yield pending
+            finally:
+                if not exhausted:
+                    cancel = getattr(reader, "cancel", None)
+                    if callable(cancel):
+                        try:
+                            cancel()
+                        except Exception:
+                            pass
+                close = getattr(reader, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+        return batches()
+
+    def query_inventory_mac_presence(self, macs: Sequence[str], start: str, stop: str) -> set[str]:
+        """Return selected MACs with packets in the half-open time window.
+
+        MAC inputs accept only 12 hexadecimal digits with no separators, six
+        colon- or hyphen-separated octets, or Cisco-style dotted octets. They
+        are normalized to lowercase colon-separated octets before they are
+        SQL-quoted; malformed identities are rejected before querying.
+        The query is a single selected-identity lookup and never enumerates
+        the measurement's fleet-wide identity set.
+
+        Query and response errors propagate so callers cannot mistake storage
+        failure for successful proof of absence.
+        """
+        from datetime import datetime
+
+        if not isinstance(macs, Sequence) or isinstance(macs, (str, bytes)):
+            raise ValueError("macs must be a sequence of MAC addresses")
+
+        def normalize_mac(value: object) -> str | None:
+            if not isinstance(value, str):
+                return None
+            candidate = value.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{12}", candidate):
+                compact = candidate.lower()
+                return ":".join(compact[index : index + 2] for index in range(0, 12, 2))
+            if re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", candidate):
+                return candidate.lower()
+            if re.fullmatch(r"[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5}", candidate):
+                return candidate.replace("-", ":").lower()
+            if re.fullmatch(r"[0-9a-fA-F]{4}(?:\.[0-9a-fA-F]{4}){2}", candidate):
+                compact = candidate.replace(".", "").lower()
+                return ":".join(compact[index : index + 2] for index in range(0, 12, 2))
+            return None
+
+        if not isinstance(start, str) or not isinstance(stop, str):
+            raise ValueError("start and stop must be ISO timestamp strings")
+        try:
+            start_value = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            stop_value = datetime.fromisoformat(stop.replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("start and stop must be valid ISO timestamps") from exc
+        if "T" not in start or "T" not in stop:
+            raise ValueError("start and stop must be ISO datetime timestamps")
+        if start_value.tzinfo is None or start_value.utcoffset() is None:
+            raise ValueError("start must include a timezone")
+        if stop_value.tzinfo is None or stop_value.utcoffset() is None:
+            raise ValueError("stop must include a timezone")
+        if start_value >= stop_value:
+            raise ValueError("start must be before stop")
+
+        normalized = sorted({value for mac in macs if (value := normalize_mac(mac)) is not None})
+        if len(normalized) > 250:
+            raise ValueError("at most 250 unique valid MAC addresses may be queried")
+        if not normalized:
+            return set()
+
+        quoted_macs = ", ".join(_sql_quote(mac) for mac in normalized)
+        query = (
+            'SELECT DISTINCT "mac_address" FROM "mac_traffic" '
+            f"WHERE time >= {_sql_quote(start)} AND time < {_sql_quote(stop)} "
+            'AND "mac_address" IS NOT NULL '
+            f'AND LOWER("mac_address") IN ({quoted_macs})'
+        )
+        result = self._client.query(query, database=self.database)
+        frame = result.to_pandas() if hasattr(result, "to_pandas") else None
+        if not isinstance(frame, pd.DataFrame) or "mac_address" not in frame.columns:
+            raise ValueError("Inventory MAC presence query returned an invalid result")
+
+        found: set[str] = set()
+        for value in frame["mac_address"].tolist():
+            if not isinstance(value, str):
+                raise ValueError("Inventory MAC presence query returned an invalid identity")
+            normalized_value = normalize_mac(value)
+            if normalized_value is None or normalized_value not in normalized:
+                raise ValueError("Inventory MAC presence query returned an unrequested identity")
+            found.add(normalized_value)
+        return found
 
     async def health_check(self) -> bool:
         """Check whether the InfluxDB connection is alive.
@@ -664,6 +854,8 @@ class InfluxRepository:
         nonzero: bool = False,
         fields: Optional[List[str]] = None,
         threshold: Optional[float] = 0.0,
+        *,
+        raise_on_error: bool = False,
     ) -> List[str]:
         """List distinct identifier values between two timestamps.
 
@@ -724,6 +916,8 @@ class InfluxRepository:
                 exc,
                 query,
             )
+            if raise_on_error:
+                raise RuntimeError("Historical identifier query failed") from exc
         return ids
 
     def query_collapsed_port_counts(

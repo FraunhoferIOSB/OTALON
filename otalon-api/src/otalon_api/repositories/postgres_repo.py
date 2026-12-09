@@ -1440,6 +1440,79 @@ class PostgresRepository:
                     last_series_id = str(rows[-1]["series_id"])
                     yield [{"series_id": str(row["series_id"]), "has_frequency_profile": True} for row in rows]
 
+    def iter_selector_profile_identity_batches(self, module: str) -> Iterator[list[dict[str, Any]]]:
+        """Stream compact canonical bounds/frequency identity flags for conn.
+
+        Scope is EXACTLY that of ``query_selector_profile_flags('conn', ...)``:
+        only ``bounds.module = 'conn'`` and ``frequency_profiles.module =
+        'conn'`` rows; the legacy ``netcap`` bounds alias is NOT consulted.
+
+        Each step runs one statement inside the repeatable-read read-only
+        snapshot. Per table, the first 250 DISTINCT ``series_id`` values after
+        the keyset cursor are taken (so duplicate rows cannot starve a page);
+        the UNION of both tables' unique IDs is re-limited to 250, which is
+        complete because the 250 smallest IDs of a union always lie within the
+        union of each source's 250 smallest. Flags for the <=250 page IDs are
+        resolved by exact primary-key EXISTS probes. No full-table GROUP BY is
+        repeated per step.
+        """
+        self._validate_selector_module(module)
+        if module != "conn":
+            raise ValueError("compact selector profile identities are only available for conn")
+
+        batch_size = 250
+        sql = (
+            "WITH bounds_ids AS ("
+            " SELECT DISTINCT series_id FROM bounds"
+            " WHERE module = 'conn' AND series_id IS NOT NULL"
+            " AND (%s::text IS NULL OR series_id > %s)"
+            " ORDER BY series_id ASC LIMIT %s"
+            "), frequency_ids AS ("
+            " SELECT DISTINCT series_id FROM frequency_profiles"
+            " WHERE module = 'conn' AND series_id IS NOT NULL"
+            " AND (%s::text IS NULL OR series_id > %s)"
+            " ORDER BY series_id ASC LIMIT %s"
+            "), page_ids AS ("
+            " SELECT series_id FROM bounds_ids"
+            " UNION"
+            " SELECT series_id FROM frequency_ids"
+            " ORDER BY series_id ASC LIMIT %s"
+            ")"
+            " SELECT page.series_id,"
+            " EXISTS (SELECT 1 FROM bounds bound"
+            " WHERE bound.module = 'conn' AND bound.series_id = page.series_id) AS has_bounds,"
+            " EXISTS (SELECT 1 FROM frequency_profiles profile"
+            " WHERE profile.module = 'conn' AND profile.series_id = page.series_id) AS has_frequency_profile"
+            " FROM page_ids page ORDER BY page.series_id ASC"
+        )
+        with self._topology_connection() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                last_series_id: str | None = None
+                while True:
+                    params = (
+                        last_series_id,
+                        last_series_id,
+                        batch_size,
+                        last_series_id,
+                        last_series_id,
+                        batch_size,
+                        batch_size,
+                    )
+                    cur.execute(sql, params)
+                    rows = [dict(row) for row in cur.fetchmany(batch_size)]
+                    if not rows:
+                        break
+                    last_series_id = str(rows[-1]["series_id"])
+                    yield [
+                        {
+                            "series_id": str(row["series_id"]),
+                            "has_bounds": bool(row["has_bounds"]),
+                            "has_frequency_profile": bool(row["has_frequency_profile"]),
+                        }
+                        for row in rows
+                    ]
+
     @staticmethod
     def _selector_profile_base_key(series_id: str) -> tuple[str, ...]:
         """Port-less base key using the profile-specific ``parse_uci`` convention."""
@@ -1809,66 +1882,82 @@ class PostgresRepository:
         self,
         module: str,
         series_ids: Sequence[str],
-        since: datetime,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> dict[str, int]:
         """Count absence episodes per series from an inclusive start instant.
 
         Args:
             module: Detection module name.
             series_ids: Series identifiers to aggregate.
-            since: Inclusive lower bound applied to ``start_ts``.
+            since: Optional inclusive lower bound applied to ``start_ts``.
+            until: Optional exclusive upper bound applied to ``start_ts``.
 
         Returns:
             Mapping from series identifier to episode count.
         """
         if not series_ids:
             return {}
+        clauses = [
+            "module = %(module)s",
+            "anomaly_type = 'AbsenceAnomaly'",
+            "series_id = ANY(%(series_ids)s)",
+        ]
+        params: dict[str, Any] = {"module": module, "series_ids": list(series_ids)}
+        if since is not None:
+            clauses.append("start_ts >= %(since)s")
+            params["since"] = since
+        if until is not None:
+            clauses.append("start_ts < %(until)s")
+            params["until"] = until
         sql = """
             SELECT series_id, COUNT(*) AS absence_count
             FROM anomalies
-            WHERE module = %(module)s
-              AND anomaly_type = 'AbsenceAnomaly'
-              AND start_ts >= %(since)s
-              AND series_id = ANY(%(series_ids)s)
+            WHERE """ + " AND ".join(clauses) + """
             GROUP BY series_id
         """
-        rows = self._execute_query(
-            sql,
-            {"module": module, "since": since, "series_ids": list(series_ids)},
-        )
+        rows = self._execute_query(sql, params)
         return {str(row["series_id"]): int(row["absence_count"]) for row in rows}
 
     def count_recent_frequency_anomalies(
         self,
         module: str,
         series_ids: Sequence[str],
-        since: datetime,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> dict[str, int]:
         """Count frequency-anomaly episodes per series from an inclusive instant.
 
         Args:
             module: Detection module name.
             series_ids: Series identifiers to aggregate.
-            since: Inclusive lower bound applied to ``start_ts``.
+            since: Optional inclusive lower bound applied to ``start_ts``.
+            until: Optional exclusive upper bound applied to ``start_ts``.
 
         Returns:
             Mapping from series identifier to episode count.
         """
         if not series_ids:
             return {}
+        clauses = [
+            "module = %(module)s",
+            "anomaly_type = 'FrequencyAnomaly'",
+            "series_id = ANY(%(series_ids)s)",
+        ]
+        params: dict[str, Any] = {"module": module, "series_ids": list(series_ids)}
+        if since is not None:
+            clauses.append("start_ts >= %(since)s")
+            params["since"] = since
+        if until is not None:
+            clauses.append("start_ts < %(until)s")
+            params["until"] = until
         sql = """
             SELECT series_id, COUNT(*) AS frequency_count
             FROM anomalies
-            WHERE module = %(module)s
-              AND anomaly_type = 'FrequencyAnomaly'
-              AND start_ts >= %(since)s
-              AND series_id = ANY(%(series_ids)s)
+            WHERE """ + " AND ".join(clauses) + """
             GROUP BY series_id
         """
-        rows = self._execute_query(
-            sql,
-            {"module": module, "since": since, "series_ids": list(series_ids)},
-        )
+        rows = self._execute_query(sql, params)
         return {str(row["series_id"]): int(row["frequency_count"]) for row in rows}
 
     def query_frequency_events(
@@ -1909,6 +1998,7 @@ class PostgresRepository:
         series_id: str,
         since: datetime | None = None,
         limit: int = 50,
+        until: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Return the newest rhythm anomaly episodes for one series.
 
@@ -1927,6 +2017,7 @@ class PostgresRepository:
             series_id: Series identifier.
             since: Optional inclusive lower bound applied to ``start_ts``.
             limit: Maximum number of episodes to return.
+            until: Optional exclusive upper bound applied to ``start_ts``.
 
         Returns:
             Matching anomaly rows ordered newest first.
@@ -1940,6 +2031,9 @@ class PostgresRepository:
         if since is not None:
             clauses.append("start_ts >= %(since)s")
             params["since"] = since
+        if until is not None:
+            clauses.append("start_ts < %(until)s")
+            params["until"] = until
         where_str = " AND ".join(clauses)
         sql = f"""
             SELECT anomaly_type, start_ts, end_ts, confidence
@@ -2303,66 +2397,78 @@ class PostgresRepository:
         rows = self._execute_query(sql, {"since": since})
         return self._deserialize_json_columns(rows)
 
-    def query_dashboard_kpis(self, since: str) -> dict[str, Any]:
-        """Aggregate dashboard KPI values since a given timestamp.
+    def query_dashboard_kpis(self, since: str, stop: str | None = None) -> dict[str, Any]:
+        """Aggregate dashboard KPI values over a half-open time window.
 
-        Alarm group counts are computed directly from the ``alarms``
-        table.  Anomaly counts and affected series are derived via a
-        correlated subquery that matches anomalies through the alarm's
-        ``series_ids`` JSON array and time window overlap.
+        Alarm groups and their flattened series membership are scoped once.
+        Anomalies are bounded before the existing newest-first limit, then
+        matched once against the materialized membership relation.
 
-        To prevent runaway queries on large datasets, the anomaly
-        subqueries are limited to the most recent 10,000 anomalies
-        within the time window. When this limit is hit, a warning
-        flag is set in the result.
+        To prevent runaway queries on large datasets, at most the most recent
+        10,000 anomalies in the requested window are matched. When this limit
+        is hit, a warning flag is set in the result.
 
         Args:
-            since: ISO-8601 timestamp string.
+            since: Inclusive ISO-8601 window start.
+            stop: Exclusive ISO-8601 window end. ``None`` retains the legacy
+                since-only query behavior for existing callers.
 
         Returns:
             Dict with keys ``active_alarm_groups``, ``total_alarm_groups``,
             ``total_anomalies``, ``affected_series_count``, ``last_alarm_timestamp``,
             and ``anomaly_limit_reached`` (bool).
         """
-        # Limit anomalies to prevent runaway queries
         max_anomalies = 10000
-        sql = """
-            WITH limited_anomalies AS (
+        stop_filter = "AND start_ts < %(stop)s" if stop is not None else ""
+        alarm_stop_filter = "AND start_timestamp < %(stop)s" if stop is not None else ""
+        sql = f"""
+            WITH scoped_alarms AS MATERIALIZED (
+                SELECT id, start_timestamp, end_timestamp, is_active, series_ids
+                FROM alarms
+                WHERE end_timestamp > %(since)s
+                  {alarm_stop_filter}
+            ), alarm_series AS MATERIALIZED (
+                SELECT alarm.id AS alarm_id,
+                       alarm.start_timestamp,
+                       alarm.end_timestamp,
+                       member.series_id
+                FROM scoped_alarms alarm
+                CROSS JOIN LATERAL jsonb_array_elements_text(alarm.series_ids::jsonb)
+                    AS member(series_id)
+            ),
+            limited_anomalies AS MATERIALIZED (
                 SELECT id, series_id, start_ts
                 FROM anomalies
                 WHERE start_ts >= %(since)s
+                  {stop_filter}
                 ORDER BY start_ts DESC
                 LIMIT %(max_anomalies)s
+            ), matched_alarm_anomalies AS MATERIALIZED (
+                SELECT DISTINCT anomaly.id AS anomaly_id, anomaly.series_id
+                FROM limited_anomalies anomaly
+                JOIN alarm_series membership ON membership.series_id = anomaly.series_id
+                  AND anomaly.start_ts >= membership.start_timestamp
+                  AND anomaly.start_ts <= COALESCE(membership.end_timestamp, NOW())
             )
             SELECT
-                COUNT(*) FILTER (WHERE ag.is_active = true) AS active_alarm_groups,
+                COUNT(*) FILTER (WHERE alarm.is_active = true) AS active_alarm_groups,
                 COUNT(*) AS total_alarm_groups,
                 COALESCE((
-                    SELECT COUNT(DISTINCT a.id)
-                    FROM limited_anomalies a
-                    JOIN alarms ag2 ON a.series_id = ANY(
-                        SELECT jsonb_array_elements_text(ag2.series_ids::jsonb)
-                    )
-                    AND a.start_ts >= ag2.start_timestamp
-                    AND a.start_ts <= COALESCE(ag2.end_timestamp, NOW())
-                    WHERE ag2.end_timestamp > %(since)s  -- API-069: overlap, not start-only
+                    SELECT COUNT(DISTINCT anomaly_id)
+                    FROM matched_alarm_anomalies
                 ), 0) AS total_anomalies,
                 COALESCE((
-                    SELECT COUNT(DISTINCT a.series_id)
-                    FROM limited_anomalies a
-                    JOIN alarms ag2 ON a.series_id = ANY(
-                        SELECT jsonb_array_elements_text(ag2.series_ids::jsonb)
-                    )
-                    AND a.start_ts >= ag2.start_timestamp
-                    AND a.start_ts <= COALESCE(ag2.end_timestamp, NOW())
-                    WHERE ag2.end_timestamp > %(since)s  -- API-069: overlap, not start-only
+                    SELECT COUNT(DISTINCT series_id)
+                    FROM matched_alarm_anomalies
                 ), 0) AS affected_series_count,
-                MAX(ag.start_timestamp) AS last_alarm_timestamp,
+                MAX(alarm.start_timestamp) AS last_alarm_timestamp,
                 (SELECT COUNT(*) FROM limited_anomalies) >= %(max_anomalies)s AS anomaly_limit_reached
-            FROM alarms ag
-            WHERE ag.end_timestamp > %(since)s  -- API-069: overlap, not start-only
+            FROM scoped_alarms alarm
         """
-        rows = self._execute_query(sql, {"since": since, "max_anomalies": max_anomalies})
+        params: dict[str, Any] = {"since": since, "max_anomalies": max_anomalies}
+        if stop is not None:
+            params["stop"] = stop
+        rows = self._execute_query(sql, params)
         if rows:
             return dict(rows[0])
         return {
@@ -2734,12 +2840,15 @@ class PostgresRepository:
     ) -> Iterator[tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]]:
         """Stream devices matching endpoint IP/MAC keys, retaining only bounded row batches.
 
-        All keys are applied in ONE statement: a UNION of ``unnest(keys)``
-        joins onto the exact normalized interface expressions selects the
-        scoped device ids, joined once to ``devices`` ordered by id. The rows
-        are read through a unique server-side cursor in batches of 250 inside
-        the repeatable-read read-only snapshot, while interface batches use a
-        separate ordinary cursor (savepoint recovery unchanged).
+        All keys are applied in ONE statement: ``devices`` rows whose id is a
+        member of a single ``network_interfaces`` semijoin subquery. The
+        subquery ORs the exact normalized IP and MAC expressions, each
+        compared with ``= ANY(<keys>::text[])`` (absent key kinds omit their
+        branch). Semijoin membership yields each matching device at most once
+        and rows are ordered by ``d.id ASC``. The rows are read through a
+        unique server-side cursor in batches of 250 inside the repeatable-read
+        read-only snapshot, while interface batches use a separate ordinary
+        cursor (savepoint recovery unchanged).
         """
         import uuid
 
@@ -2750,30 +2859,25 @@ class PostgresRepository:
         if not ip_keys and not mac_keys:
             return
 
-        branches: list[str] = []
+        predicates: list[str] = []
         params: list[Any] = []
         if ip_keys:
-            branches.append(
-                "SELECT ni.device_id AS device_id "
-                "FROM unnest(%s::text[]) AS ip_keys(ip_key) "
-                "JOIN network_interfaces ni ON "
+            predicates.append(
                 "(CASE WHEN masklen(ni.ipv4_address) = 32 THEN host(ni.ipv4_address) "
-                "ELSE ni.ipv4_address::text END) = ip_keys.ip_key"
+                "ELSE ni.ipv4_address::text END) = ANY(%s::text[])"
             )
             params.append(ip_keys)
         if mac_keys:
-            branches.append(
-                "SELECT ni.device_id AS device_id "
-                "FROM unnest(%s::text[]) AS mac_keys(mac_key) "
-                "JOIN network_interfaces ni ON "
+            predicates.append(
                 "lower(replace(regexp_replace(COALESCE(ni.mac_address, ''), "
-                "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = mac_keys.mac_key"
+                "'^[[:space:]]+|[[:space:]]+$', '', 'g'), '-', ':')) = ANY(%s::text[])"
             )
             params.append(mac_keys)
         candidate_sql = (
-            "WITH candidate_ids AS ("
-            + " UNION ".join(branches)
-            + ") SELECT d.* FROM candidate_ids c JOIN devices d ON d.id = c.device_id ORDER BY d.id ASC"
+            "SELECT d.* FROM devices d WHERE d.id IN ("
+            "SELECT ni.device_id FROM network_interfaces ni WHERE "
+            + " OR ".join(predicates)
+            + ") ORDER BY d.id ASC"
         )
 
         batch_size = 250

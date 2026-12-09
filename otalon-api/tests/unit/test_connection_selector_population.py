@@ -73,6 +73,8 @@ class FakePG:
         self.devices = list(devices)  # (hostname, mac, ip)
         self.fail_flags = fail_flags
         self.flag_batches: list[int] = []
+        self.profile_stream_batches: list[int] = []
+        self.profile_stream_closed = 0
         self.scope_calls: list[Any] = []
         self.iter_closed = 0
         self.meta_calls: list[tuple[list[str], list[str]]] = []
@@ -86,6 +88,26 @@ class FakePG:
             i: {"profiled": i in self.profiled or i in self.frequency, "has_frequency_profile": i in self.frequency}
             for i in ids
         }
+
+    def iter_selector_profile_identity_batches(self, module: str) -> Iterator[list[dict[str, Any]]]:
+        assert module == "conn"
+        try:
+            if self.fail_flags:
+                raise RuntimeError("flags down")
+            identities = sorted(self.profiled | set(self.frequency))
+            for offset in range(0, len(identities), 250):
+                batch = identities[offset : offset + 250]
+                self.profile_stream_batches.append(len(batch))
+                yield [
+                    {
+                        "series_id": identity,
+                        "has_bounds": identity in self.profiled,
+                        "has_frequency_profile": identity in self.frequency,
+                    }
+                    for identity in batch
+                ]
+        finally:
+            self.profile_stream_closed += 1
 
     def iter_selector_frequency_profiles(self, module: str) -> Iterator[list[dict[str, Any]]]:
         assert module == "conn"
@@ -204,7 +226,9 @@ def test_profile_flags_cross_chunk_base_correlation() -> None:
     pg = FakePG(profiled={ids[-1]})
     pop, _, _ = make(ids, pg)
     resp = pop.page(req())
-    assert pg.flag_batches == [250, 50]
+    assert pg.flag_batches == []
+    assert pg.profile_stream_batches == [1]
+    assert pg.profile_stream_closed == 1
     assert (
         resp.items[0].profiled is True
         and resp.items[0].has_frequency_profile is False
