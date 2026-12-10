@@ -11,6 +11,7 @@ import pytest
 
 from otalon_api.api.schemas.timeseries import SelectorDetailRequest, SelectorDetailResponse, SelectorItem
 from otalon_api.domain.netcap.models import proto_series_hash
+from otalon_api.services import timeseries_service as timeseries_service_module
 from otalon_api.services.selector_detail_service import SelectorDetailService
 from otalon_api.services.selector_service import SelectorService
 
@@ -26,6 +27,14 @@ SIBLING = f"{PREFIX}/2000/80/{TAIL}"
 WILDCARD = f"{PREFIX}/*/80/{TAIL}"
 RANDOM_KEY = f"{PREFIX}/3000/80/{TAIL}"
 OTHER_BASE = f"{PREFIX}/4000/81/{TAIL}"
+V6_SRC = "2001:db8::1"
+V6_DST = "2001:db8::2"
+V6_SRC_ALTERNATE = "2001:0db8:0000:0000:0000:0000:0000:0001"
+V6_DST_ALTERNATE = "2001:0db8:0000:0000:0000:0000:0000:0002"
+V6_TAIL = "Ethernet:IP/TCP/HTTP"
+V6_PREFIX = f"{SRC_MAC}/{DST_MAC}/0/6/{V6_SRC}/{V6_DST}"
+V6_CONCRETE = f"{V6_PREFIX}/1000/80/{V6_TAIL}"
+V6_ALTERNATE = f"{SRC_MAC}/{DST_MAC}/0/6/{V6_SRC_ALTERNATE}/{V6_DST_ALTERNATE}/1000/80/{V6_TAIL}"
 
 STACK = "Ethernet:IP:UDP"
 STACK_HASH = proto_series_hash(STACK)
@@ -195,6 +204,68 @@ def test_conn_concrete_remains_concrete_beside_wildcard() -> None:
     assert agg.calls == 0
     assert service.detail(request) is not None  # per-request, no cache assumptions
     assert influx.list_calls == 2
+
+
+def test_conn_ipv6_live_match_normalizes_only_exact_raw_field_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    unrelated_base = f"{SRC_MAC}/cc:00:00:00:00:03/0/6/{V6_SRC_ALTERNATE}/{V6_DST_ALTERNATE}/1000/80/{V6_TAIL}"
+    unrelated_protocol = f"{SRC_MAC}/{DST_MAC}/0/6/{V6_SRC_ALTERNATE}/{V6_DST_ALTERNATE}/1000/80/Ethernet:IP/UDP/HTTP"
+    same_fields_different_ip = f"{SRC_MAC}/{DST_MAC}/0/6/2001:db8::3/{V6_DST_ALTERNATE}/1000/80/{V6_TAIL}"
+    duplicate_hit = V6_ALTERNATE
+    influx = FakeInflux(
+        raw_ids=[unrelated_base, unrelated_protocol, same_fields_different_ip, V6_ALTERNATE, duplicate_hit]
+    )
+    normalized: list[str] = []
+    normalize = timeseries_service_module.normalize_uci
+
+    def spy(uci: str) -> str:
+        normalized.append(uci)
+        return normalize(uci)
+
+    monkeypatch.setattr(timeseries_service_module, "normalize_uci", spy)
+    service, request, influx, pg, _, _ = _make("conn", V6_CONCRETE, influx=influx)
+
+    result = service.detail(request)
+
+    item = _item(result)
+    assert result is not None and result.work_scope == "global_grouping_scan"
+    assert item.series_id == V6_CONCRETE and item.timeseries_id == V6_CONCRETE
+    assert item.presence == "live" and item.member_count == 1
+    assert normalized == [same_fields_different_ip, V6_ALTERNATE]
+    assert influx.list_calls == 1
+    assert pg.identity_calls == []
+    assert pg.flag_calls == [("conn", [V6_CONCRETE])]
+
+
+def test_conn_does_not_canonicalize_requested_ipv6_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    noncanonical_request = (
+        f"{SRC_MAC}/{DST_MAC}/0/6/{V6_SRC_ALTERNATE}/{V6_DST_ALTERNATE}/1000/80/{V6_TAIL}"
+    )
+    influx = FakeInflux(raw_ids=[V6_CONCRETE])
+    normalized: list[str] = []
+    normalize = timeseries_service_module.normalize_uci
+
+    def spy(uci: str) -> str:
+        normalized.append(uci)
+        return normalize(uci)
+
+    monkeypatch.setattr(timeseries_service_module, "normalize_uci", spy)
+    service, request, _, pg, _, _ = _make("conn", noncanonical_request, influx=influx)
+
+    assert service.detail(request) is None
+    assert normalized == [V6_CONCRETE]
+    assert pg.identity_calls == [("conn", noncanonical_request)]
+
+
+def test_conn_live_match_preserves_missing_terminal_field_padding() -> None:
+    short_id = f"{SRC_MAC}/{DST_MAC}/0/6/192.0.2.1"
+    padded_identity = f"{short_id}////"
+    service, request, influx, pg, _, _ = _make("conn", padded_identity, influx=FakeInflux(raw_ids=[short_id]))
+
+    item = _item(service.detail(request))
+
+    assert item.series_id == padded_identity and item.presence == "live"
+    assert influx.list_calls == 1
+    assert pg.identity_calls == []
 
 
 def test_conn_exact_representative_borrows_group_and_one_collapsed_lookup() -> None:

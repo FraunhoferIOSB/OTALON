@@ -150,19 +150,10 @@ class TimeseriesService:
 
         Returns:
             A sorted list of distinct UCI strings when
-            *group_wildcards* is ``False``.  Otherwise a list of dicts
-            with grouping metadata and ``rule_trained``.
+        *group_wildcards* is ``False``.  Otherwise a list of dicts
+        with grouping metadata and ``rule_trained``.
         """
-        start_str, stop_str = time_policy.ui_to_influx_query_range(start, stop)
-
-        ids = self._repo.list_ids_between(
-            measurement=self._settings.netcap_measurement,
-            id_tag=self._settings.netcap_id_tag,
-            start=start_str,
-            stop=stop_str,
-            nonzero=nonzero,
-            fields=fields,
-        )
+        ids, start_str, stop_str = self._list_ids_raw(start, stop, nonzero=nonzero, fields=fields)
         ids = [normalize_uci(uid) for uid in ids]
 
         if not group_wildcards or aggregation_service is None:
@@ -194,6 +185,47 @@ class TimeseriesService:
             }
             for wildcard_uci, (members, rule_trained) in sorted(groups.items())
         ]
+
+    def _list_ids_raw(
+        self,
+        start: datetime,
+        stop: datetime,
+        nonzero: bool = False,
+        fields: list[str] | None = None,
+    ) -> tuple[list[str], str, str]:
+        """Read raw IDs and query bounds with the same contract as ``list_ids``."""
+        start_str, stop_str = time_policy.ui_to_influx_query_range(start, stop)
+
+        ids = self._repo.list_ids_between(
+            measurement=self._settings.netcap_measurement,
+            id_tag=self._settings.netcap_id_tag,
+            start=start_str,
+            stop=stop_str,
+            nonzero=nonzero,
+            fields=fields,
+        )
+        return ids, start_str, stop_str
+
+    @staticmethod
+    def _exact_match_key(value: str) -> tuple[str, ...]:
+        """Return the 9-field UCI key without source/destination IP (positions 4, 5)."""
+        fields = value.split("/", 8)
+        fields += [""] * (9 - len(fields))
+        return (*fields[:4], *fields[6:])
+
+    def has_exact_id(self, start: datetime, stop: datetime, requested_id: str) -> bool:
+        """Return whether a stored ID normalizes exactly to *requested_id*.
+
+        Performs one ``nonzero=False, fields=[]`` repository read. Rows are first
+        compared on every UCI field except source/destination IP (the only fields
+        ``normalize_uci`` can change); only key matches are normalized and compared
+        with the requested original. The requested key is computed once.
+        """
+        rows, _, _ = self._list_ids_raw(start, stop, nonzero=False, fields=[])
+        requested_key = self._exact_match_key(requested_id)
+        return any(
+            self._exact_match_key(row) == requested_key and normalize_uci(row) == requested_id for row in rows
+        )
 
     def find_active_siblings(
         self,

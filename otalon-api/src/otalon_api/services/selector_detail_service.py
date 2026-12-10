@@ -140,21 +140,24 @@ class SelectorDetailService:
         wildcard = (parts[6] if len(parts) > 6 else "") == "*" or (parts[7] if len(parts) > 7 else "") == "*"
 
         service = TimeseriesService(self._influx, self._settings, self._postgres)
-        raw_ids = [
-            str(i)
-            for i in service.list_ids(request.start, request.stop, nonzero=False, fields=[], group_wildcards=False)
-        ]
-
         members: list[str] | None = None
         rule_trained = False
         live = False
         if wildcard:
+            raw_ids = [
+                str(i)
+                for i in service.list_ids(request.start, request.stop, nonzero=False, fields=[], group_wildcards=False)
+            ]
             groups = self._aggregation.build_wildcard_groups(raw_ids)
             if rid in groups:
                 group_members, rule_trained = groups[rid]
                 members = [str(m) for m in group_members]
                 live = True
-        if not live and rid in set(raw_ids):
+            if not live and rid in set(raw_ids):
+                members = [rid]
+                live = True
+                rule_trained = False
+        elif service.has_exact_id(request.start, request.stop, rid):
             members = [rid]
             live = True
             rule_trained = False

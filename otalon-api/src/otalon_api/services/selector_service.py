@@ -126,7 +126,31 @@ class _UciMatchIndex:
         return None
 
     def any_match(self, query: str, *, query_is_left: bool) -> bool:
-        return self.first_match(query, query_is_left=query_is_left) is not None
+        """Check for a match without selecting the ordered first match."""
+        if query in self._exact:
+            return True
+
+        parts = query.split("/")
+        if _direct_key(parts) in self._direct:
+            return True
+
+        q_rev = (
+            _seg(parts, 2),
+            _seg(parts, 3),
+            _seg(parts, 5),
+            _seg(parts, 4),
+            _seg(parts, 8),
+        )
+        for bucket in (
+            self._rev_dst_mac.get(q_rev + (_seg(parts, 0),), ()),
+            self._rev_src_mac.get(q_rev + (_seg(parts, 1),), ()),
+        ):
+            for ordinal in bucket:
+                stored = self._values[ordinal]
+                left, right = (query, stored) if query_is_left else (stored, query)
+                if matches_port_collapse_sibling(left, right):
+                    return True
+        return False
 
 
 def _close(iterator: Any) -> None:
