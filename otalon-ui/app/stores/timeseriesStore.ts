@@ -46,6 +46,24 @@ export const CONNECTION_DEFAULT_FEATURES = [
  */
 let plotRequestSequence = 0
 
+/**
+ * Token of the newest `fetchAllForUci` call. A superseded call must not flip
+ * `isLoading` off while the newer call is still in flight, otherwise the live
+ * poll guard (`if (isLoading) return`) would admit overlapping loads.
+ * Invalidation deliberately does not bump this, so the latest call always
+ * releases `isLoading` even when its results were discarded.
+ */
+let loadSequence = 0
+
+/** Identity (uci) of the data last applied per store, so preserve-on-error never merges across identities. */
+const appliedPlotIdentity = new WeakMap<object, string>()
+
+const PLOT_ERROR_PREFIX = 'Failed to fetch some features: '
+
+export function invalidateTimeseriesRequests(): void {
+  plotRequestSequence += 1
+}
+
 export interface TimeseriesState {
   plotData: Record<string, TimeseriesWithBoundsItem[]>
   anomalyIntervals: AlarmIntervalItem[]
@@ -173,19 +191,38 @@ export const useTimeseriesStore = defineStore('timeseries', {
      * @param start - ISO 8601 UTC start timestamp.
      * @param stop - ISO 8601 UTC stop timestamp.
      */
-     async fetchPlotData(uci: string, features: string[], start: string, stop: string): Promise<void> {
+      async fetchPlotData(
+        uci: string,
+        features: string[],
+        start: string,
+        stop: string,
+        options: { preserveOnError?: boolean } = {},
+      ): Promise<void> {
       // Every in-flight request gets a monotonic token; only the newest may
       // write. Without this a slow earlier request (wider window, more
       // features) could resolve after a newer one and overwrite the plot
       // with data for a range the user already moved off (audit UI-08).
       const requestId = ++plotRequestSequence
 
+      // Genuinely cold: nothing is plotted yet, so there is no previous series to
+      // keep atomic. Only then may each successful feature be published as it
+      // settles, so ready plots paint while slower siblings are still pending.
+      // A warm refresh stays one atomic swap (no staggered redraw / empties).
+      const cold = Object.keys(this.plotData).length === 0
+
       const results = await Promise.allSettled(
         features.map(async (feature) => {
           const response = await $fetch<TimeseriesWithBoundsResponse>('/api/v1/anomalies/bounds', {
             params: { uci, metric: feature, start, stop, sample_max_points: this.sampleMaxPoints },
           })
-           return { feature, data: response.data as TimeseriesWithBoundsItem[], response }
+          const data = response.data as TimeseriesWithBoundsItem[]
+          // Only the still-newest request owns the store; a superseded or
+          // invalidated one (incl. A->B->A) never publishes, even incrementally.
+          if (cold && requestId === plotRequestSequence) {
+            this.plotData = { ...this.plotData, [feature]: data }
+            appliedPlotIdentity.set(this, uci)
+          }
+          return { feature, data, response }
         }),
       )
 
@@ -209,10 +246,25 @@ export const useTimeseriesStore = defineStore('timeseries', {
         }
       }
 
-      this.plotData = newPlotData
+      // Same-identity error preservation lives here only (pages pass the option
+      // and do not merge). Previous series are kept for features that failed
+      // now, but never across a different identity.
+      const previousIdentity = appliedPlotIdentity.get(this)
+      const sameIdentity = previousIdentity === undefined || previousIdentity === uci
+      // A cold load has nothing to preserve (incremental entries are this request's
+      // own); assigning newPlotData restores the deterministic requested order.
+      this.plotData = !cold && options.preserveOnError && errors.length > 0 && sameIdentity
+        ? { ...this.plotData, ...newPlotData }
+        : newPlotData
+      appliedPlotIdentity.set(this, uci)
       this.sampledPointCount = sampledPointCount
       this.bucketSeconds = bucketSeconds
-      this.error = errors.length > 0 ? `Failed to fetch some features: ${errors.join('; ')}` : null
+
+      // Own only the plot-fetch error: a concurrent anomaly-interval (or feature)
+      // error must be neither cleared by a successful plot read nor overwritten.
+      const plotError = errors.length > 0 ? `${PLOT_ERROR_PREFIX}${errors.join('; ')}` : null
+      const foreign = this.error && !this.error.startsWith(PLOT_ERROR_PREFIX) ? this.error : null
+      this.error = plotError ? (foreign ? `${plotError}; ${foreign}` : plotError) : foreign
     },
 
     /**
@@ -224,16 +276,22 @@ export const useTimeseriesStore = defineStore('timeseries', {
      * @param start - ISO 8601 UTC start timestamp.
      * @param stop - ISO 8601 UTC stop timestamp.
      */
-    async fetchAnomalyIntervals(uci: string, start: string, stop: string): Promise<void> {
-      try {
-        const response = await $fetch<AlarmIntervalsResponse>('/api/v1/anomalies/intervals', {
-          params: { uci, start, stop },
-        })
-        this.anomalyIntervals = response.data
-      } catch (error: unknown) {
-        this.error = `Failed to fetch anomaly intervals: ${extractErrorMessage(error)}`
-      }
-    },
+      async fetchAnomalyIntervals(uci: string, start: string, stop: string): Promise<void> {
+       const requestId = plotRequestSequence
+       try {
+         const response = await $fetch<AlarmIntervalsResponse>('/api/v1/anomalies/intervals', {
+           params: { uci, start, stop },
+         })
+         if (requestId !== plotRequestSequence) return
+         this.anomalyIntervals = response.data
+         } catch (error: unknown) {
+          if (requestId !== plotRequestSequence) return
+          // Append rather than overwrite so a plot-fetch error is never masked.
+          const message = `Failed to fetch anomaly intervals: ${extractErrorMessage(error)}`
+          if (!this.error) this.error = message
+          else if (!this.error.includes(message)) this.error = `${this.error}; ${message}`
+        }
+       },
 
     /**
      * Fetch all data for a UCI: plot data and anomaly intervals in parallel.
@@ -245,7 +303,13 @@ export const useTimeseriesStore = defineStore('timeseries', {
      * @param start - ISO 8601 UTC start timestamp.
      * @param stop - ISO 8601 UTC stop timestamp.
      */
-    async fetchAllForUci(uci: string, start: string, stop: string): Promise<void> {
+      async fetchAllForUci(
+        uci: string,
+        start: string,
+        stop: string,
+        options: { preserveOnError?: boolean } = {},
+      ): Promise<void> {
+      const loadId = ++loadSequence
       this.isLoading = true
       this.error = null
 
@@ -266,7 +330,7 @@ export const useTimeseriesStore = defineStore('timeseries', {
             ]
 
       await Promise.allSettled([
-        this.fetchPlotData(uci, features, start, stop),
+        this.fetchPlotData(uci, features, start, stop, options),
         this.fetchAnomalyIntervals(uci, start, stop),
       ])
 
@@ -274,7 +338,7 @@ export const useTimeseriesStore = defineStore('timeseries', {
         this.visibleFeatures = Object.keys(this.plotData)
       }
 
-      this.isLoading = false
+      if (loadId === loadSequence) this.isLoading = false
     },
 
     /**

@@ -259,7 +259,7 @@ async function checkpointMount(lane: typeof checkpointLanes[number], query: Reco
   configure?.(fixture)
   const wrapper = mountWithPlugins(lane.component, { global: { plugins: [pinia], stubs: {
     ...realComponents,
-    SharedTimeToolbarRow: { template: '<div><slot /><button class="checkpoint-refresh" @click="$emit(\'refresh\')">Refresh</button><button class="checkpoint-window" @click="$emit(\'update\')">Window</button></div>', emits: ['refresh', 'update'] },
+    SharedTimeToolbarRow: { name: 'SharedTimeToolbarRow', template: '<div><slot /><button class="checkpoint-refresh" @click="$emit(\'refresh\')">Refresh</button><button class="checkpoint-window" @click="$emit(\'update\')">Window</button></div>', emits: ['refresh', 'update'] },
     SharedErrorBanner: { template: '<div v-if="message" class="checkpoint-error">{{ message }}<button @click="$emit(\'retry\')">Retry</button></div>', props: ['message'], emits: ['retry', 'dismiss'] },
   } } })
   const store = lane.store(pinia)
@@ -600,13 +600,33 @@ describe.each(checkpointLanes)('final deferred $source consumer continuation', (
       await checkpointSettle()
       expect(ctx.calls.filter((call) => call.url.endsWith(`/selectors/${endpoint === 'detail' ? 'detail' : 'alarm-page'}`)).at(-1)?.params).toMatchObject({ series_id: older, start: originalStart })
       expect(endpoint === 'detail' ? ctx.store.selectorDetailLoading : ctx.store.selectorAlarmPageLoading).toBe(true)
-      expect(plotCalls()).toHaveLength(beforePending)
+      const pendingReads = plotCalls().slice(beforePending)
+      if (endpoint === 'detail') {
+        // Unvalidated detail: no metrics, bounds or cadence may have started.
+        expect(pendingReads).toHaveLength(0)
+      } else {
+        // Contract: validated detail starts metrics/bounds/cadence while the scoped alarm page is
+        // unresolved. Exactly the currently selected row/window's single fan-out must exist.
+        const pendingNonCadence = pendingReads.filter((call) => !call.url.endsWith('/frequency/profile'))
+        expect(pendingNonCadence.length).toBeGreaterThan(0)
+        expect(pendingNonCadence.every((call) => (call.params.uci ?? call.params.series_id) === older && call.params.start === originalStart)).toBe(true)
+        expect(new Set(pendingNonCadence.map((call) => JSON.stringify([call.url, call.params]))).size).toBe(pendingNonCadence.length)
+        const pendingCadence = pendingReads.filter((call) => call.url.endsWith('/frequency/profile'))
+        expect(pendingCadence.length).toBeGreaterThan(0)
+        // Protocols cadence uses the producer hash identity, asserted by its own producer test; the
+        // other lanes forward the selected ID unchanged.
+        if (lane.source !== 'proto_traffic') expect(pendingCadence.every((call) => call.params.uci === older)).toBe(true)
+      }
+      // Cutoff captured before the transition: the intentional older-window/older-row reads above
+      // happened before it, so the later current-window/current-row identity checks exclude them.
+      const cutoff = plotCalls().length
 
       if (transition === 'selection') {
         table.vm.$emit('select', checkpointMapped(lane.source, 4))
         await checkpointSettle()
         expect(ctx.store.selectorSelectedSeriesId).toBe(newer)
         expect(ctx.store.selectorDetail?.item.series_id).toBe(newer)
+        expect(plotCalls().slice(cutoff).filter((call) => !call.url.endsWith('/frequency/profile')).every((call) => (call.params.uci ?? call.params.series_id) === newer)).toBe(true)
       } else if (transition === 'window') {
         ctx.app.setTimeRange('2026-12-02T00:00:00Z', '2026-12-03T00:00:00Z')
         await ctx.wrapper.find('.checkpoint-window').trigger('click')
@@ -623,13 +643,13 @@ describe.each(checkpointLanes)('final deferred $source consumer continuation', (
       const readsBeforeRelease = plotCalls().map((call) => ({ url: call.url, params: { ...call.params } }))
       const authoritativeBeforeRelease = JSON.stringify({ selected: ctx.store.selectorSelectedSeriesId, detail: ctx.store.selectorDetail, detailError: ctx.store.selectorDetailError, detailLoading: ctx.store.selectorDetailLoading, alarm: ctx.store.selectorAlarmPage, alarmError: ctx.store.selectorAlarmPageError, alarmLoading: ctx.store.selectorAlarmPageLoading })
       if (transition !== 'unmount') {
-        expect(readsBeforeRelease.length).toBeGreaterThan(beforePending)
+        expect(readsBeforeRelease.length).toBeGreaterThan(cutoff)
         expect(ctx.store.selectorDetailError).toBeNull()
         expect(ctx.store.selectorAlarmPageError).toBeNull()
         expect(ctx.store.selectorDetailLoading).toBe(false)
         expect(ctx.store.selectorAlarmPageLoading).toBe(false)
         if (transition === 'window') {
-          expect(readsBeforeRelease.slice(beforePending).filter((call) => !call.url.endsWith('/frequency/profile')).every((call) => call.params.start === ctx.store.selectorQuery.start)).toBe(true)
+          expect(readsBeforeRelease.slice(cutoff).filter((call) => !call.url.endsWith('/frequency/profile')).every((call) => call.params.start === ctx.store.selectorQuery.start)).toBe(true)
         }
       }
       if (outcome === 'error') rejectPending(new Error('late-irrelevant-response'))
@@ -644,6 +664,83 @@ describe.each(checkpointLanes)('final deferred $source consumer continuation', (
       // Unmount guards page continuations; it does not promise cancellation of
       // the reusable producer store's already-issued detail/alarm GET.
     } finally { if (!leftPage) ctx.wrapper.unmount() }
+  })
+})
+
+describe.each(checkpointLanes)('latest window intent for $source soft reloads', (lane) => {
+  it('does not let a deferred older rolling reload displace a newer manual window', async () => {
+    const ctx = await checkpointMount(lane)
+    try {
+      const poll = (globalThis as unknown as { usePolling: { mock: { calls: Array<[() => Promise<void>]> } } }).usePolling.mock.calls.at(-1)![0]
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const t0 = Date.parse('2026-12-05T12:00:00Z')
+      vi.setSystemTime(t0)
+      ctx.app.setLiveMode(true)
+      const windowMs = ctx.app.liveIntervalSeconds * 1000
+      // First live poll moves off the historic window (not yet an equivalent rolling window).
+      await poll()
+      await checkpointSettle()
+      expect(ctx.store.selectorQuery.start).toBe(new Date(t0 - windowMs).toISOString())
+
+      // Second poll is a real rolling advance; hold its first await (alarm groups) open.
+      vi.setSystemTime(t0 + 10_000)
+      const olderStart = new Date(t0 + 10_000 - windowMs).toISOString()
+      let releaseOlder: () => void = () => { throw new Error('older rolling reload did not reach its groups read') }
+      let hold: Promise<unknown> | null = new Promise((resolve) => {
+        releaseOlder = () => resolve({ data: ctx.first50, row_count: 731, parameters: {} })
+      })
+      ctx.interceptors.set('/anomalies/groups', () => {
+        if (hold) {
+          const pending = hold
+          hold = null
+          return pending
+        }
+        return { data: ctx.first50, row_count: 731, parameters: {} }
+      })
+      const olderReload = poll()
+      await checkpointSettle()
+      expect(hold).toBeNull()
+
+      // Newer user intent: leave live mode and apply an exact manual window.
+      const manualStart = '2026-12-03T00:00:00Z'
+      const manualStop = '2026-12-04T00:00:00Z'
+      ctx.app.setLiveMode(false)
+      ctx.app.setTimeRange(manualStart, manualStop)
+      // Fake Date moved backwards after mount, so a DOM click can be rejected by Vue's
+      // invoker (event timestamp earlier than listener attach). Emit the stub's declared event.
+      const groupsBeforeManual = ctx.calls.filter((call) => call.url.endsWith('/anomalies/groups')).length
+      ctx.wrapper.findComponent({ name: 'SharedTimeToolbarRow' }).vm.$emit('update')
+      await checkpointSettle()
+      // The manual intent must issue its own groups GET with the exact manual start
+      // while the older rolling groups read is still unreleased.
+      expect(hold).toBeNull()
+      const manualGroups = ctx.calls.filter((call) => call.url.endsWith('/anomalies/groups')).slice(groupsBeforeManual)
+      expect(manualGroups.length).toBeGreaterThan(0)
+      expect(manualGroups.some((call) => call.method === 'GET' && call.params.start === manualStart)).toBe(true)
+      expect(ctx.store.selectorQuery.start).toBe(manualStart)
+      expect(ctx.store.selectorQuery.stop).toBe(manualStop)
+      expect(ctx.store.selectorDetail?.item.series_id).toBe(ctx.store.selectorSelectedSeriesId)
+
+      const callsBeforeRelease = ctx.calls.length
+      const stateBeforeRelease = JSON.stringify({ query: ctx.store.selectorQuery, page: ctx.store.selectorPage, selected: ctx.store.selectorSelectedSeriesId, detail: ctx.store.selectorDetail, detailError: ctx.store.selectorDetailError, alarm: ctx.store.selectorAlarmPage, alarmError: ctx.store.selectorAlarmPageError, pageError: ctx.store.selectorPageError })
+      releaseOlder()
+      await olderReload
+      await checkpointSettle()
+
+      // The released older reload must neither query, nor plot, nor change the selected window.
+      // (The shared groups store may legitimately re-scope the current alarm page; only the
+      // older reload's selector/plot/cadence continuation is forbidden.)
+      const afterRelease = ctx.calls.slice(callsBeforeRelease)
+      expect(afterRelease.filter((call) => /\/selectors\/(?:page|detail)$|\/anomalies\/(?:mac\/|proto\/)?(?:bounds|intervals)$|\/frequency\/profile$/.test(call.url))).toHaveLength(0)
+      expect(ctx.calls.filter((call) => !call.url.endsWith('/anomalies/groups') && call.params.start === olderStart)).toHaveLength(0)
+      expect(afterRelease.every((call) => call.params.start === undefined || call.params.start === manualStart)).toBe(true)
+      expect(ctx.store.selectorQuery.start).toBe(manualStart)
+      expect(ctx.store.selectorQuery.stop).toBe(manualStop)
+      expect(JSON.stringify({ query: ctx.store.selectorQuery, page: ctx.store.selectorPage, selected: ctx.store.selectorSelectedSeriesId, detail: ctx.store.selectorDetail, detailError: ctx.store.selectorDetailError, alarm: ctx.store.selectorAlarmPage, alarmError: ctx.store.selectorAlarmPageError, pageError: ctx.store.selectorPageError })).toBe(stateBeforeRelease)
+    } finally {
+      vi.useRealTimers()
+      ctx.wrapper.unmount()
+    }
   })
 })
 

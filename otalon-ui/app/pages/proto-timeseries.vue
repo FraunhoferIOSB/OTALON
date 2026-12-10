@@ -149,6 +149,7 @@ import type { AnomalyGroupItem } from '~/types/api'
 import { useProtoSourcesStore } from '~/stores/protoSourcesStore'
 import { DOMAIN_ICONS } from '~/composables/useNavigation'
 import { useProtoTimeseriesStore } from '~/stores/protoTimeseriesStore'
+import { invalidateProtoTimeseriesRequests } from '~/stores/protoTimeseriesStore'
 import { useAlarmsStore } from '~/stores/alarmsStore'
 import { useAppStore } from '~/stores/appStore'
 import { useFrequencyStore } from '~/stores/frequencyStore'
@@ -158,6 +159,12 @@ import { buildProtoTimeseriesContribution, buildTimeseriesSummary } from '~/util
 import type { FeatureToggleDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
 import { useDisplaySettings } from '~/composables/useDisplaySettings'
 import { buildProtocolItems } from '~/utils/protocol'
+import {
+  isEquivalentRollingSelectorWindow,
+  isSelectorDetailCurrent,
+  loadSelectorDetail,
+  refreshSelectorWindow,
+} from '~/utils/selector-page-state'
 import {
   explicitAlarmGroupError,
   mergeScopeGroups,
@@ -433,15 +440,22 @@ function onPageRequest(request: { offset: number; limit: number; sortBy?: string
   }
 }
 
-async function loadSelectedPlots(): Promise<void> {
-  const detail = protoSourcesStore.selectorDetail?.item
-  const selected = protoSourcesStore.selectorSelectedSeriesId
-  // No new request may start after the page is gone or once the selection was emptied.
-  if (!selected || unmounted) return
-  const plottingId = detail?.timeseries_id ?? selected
-  const { start, stop } = lastFetchParams.value
+/**
+ * Request metrics/overlays for one validated selection and window (the window the exact
+ * detail was validated for, not `lastFetchParams`). Same-identity error preservation is
+ * owned by the store via `preserveOnError`; the page does not merge.
+ */
+async function loadSelectedPlots(
+  selected: string,
+  start: string,
+  stop: string,
+  preserveExistingData = false,
+): Promise<void> {
+  // No new request may start after the page is gone or once the selection changed.
+  if (unmounted || protoSourcesStore.selectorSelectedSeriesId !== selected) return
+  const plottingId = protoSourcesStore.selectorDetail?.item.timeseries_id ?? selected
   await Promise.allSettled([
-    protoTimeseriesStore.fetchAllForProto(plottingId, start, stop),
+    protoTimeseriesStore.fetchAllForProto(plottingId, start, stop, { preserveOnError: preserveExistingData }),
     // Same identity the lane gate derives (`frequencySeriesId`): the producer plotting ID.
     frequencyStore.fetchProfile(protoFrequencySeriesId(plottingId), FREQUENCY_MODULE),
   ])
@@ -459,13 +473,13 @@ let selectionEpoch = 0
 let selectionInflight: { key: string; promise: Promise<void> } | null = null
 
 /** Identical selection loads (same epoch, key, window and alarm scope) share one in-flight execution. */
-function loadSelection(): Promise<void> {
+function loadSelection(preserveExistingData = false): Promise<void> {
   const selectedId = protoSourcesStore.selectorSelectedSeriesId
   if (!selectedId || unmounted) return Promise.resolve()
   const query = protoSourcesStore.selectorQuery
-  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null])
+  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null, preserveExistingData])
   if (selectionInflight?.key === key) return selectionInflight.promise
-  const entry = { key, promise: runSelection(selectedId) }
+  const entry = { key, promise: runSelection(selectedId, preserveExistingData) }
   selectionInflight = entry
   const clear = (): void => {
     if (selectionInflight === entry) selectionInflight = null
@@ -474,27 +488,32 @@ function loadSelection(): Promise<void> {
   return entry.promise
 }
 
-async function runSelection(selectedId: string): Promise<void> {
+async function runSelection(selectedId: string, preserveExistingData = false): Promise<void> {
+  const epochAtStart = selectionEpoch
   const windowAtStart = `${protoSourcesStore.selectorQuery.start}|${protoSourcesStore.selectorQuery.stop}`
   // The store clears detail on selection/window change, so a matching cached detail is current for this window.
-  const detailCached = protoSourcesStore.selectorDetail?.item.series_id === selectedId && !protoSourcesStore.selectorDetailError
+  const detailCached = isSelectorDetailCurrent(protoSourcesStore) && !protoSourcesStore.selectorDetailError
   if (!detailCached) {
-    await protoSourcesStore.loadSelectorDetail()
+    await loadSelectorDetail(protoSourcesStore, { awaitAlarmPage: false })
   } else if (
     (!protoSourcesStore.selectorAlarmPage || protoSourcesStore.selectorAlarmPageError)
     && !protoSourcesStore.selectorAlarmPageLoading
   ) {
-    await protoSourcesStore.loadSelectorAlarmPage(0, 100)
+    void protoSourcesStore.loadSelectorAlarmPage(0, 100)
   }
+  // Metrics depend only on the exact detail (the alarm page is not awaited), for the same
+  // epoch (A->B->A bumps it), selection and window.
   if (
     unmounted
+    || selectionEpoch !== epochAtStart
     || `${protoSourcesStore.selectorQuery.start}|${protoSourcesStore.selectorQuery.stop}` !== windowAtStart
     || protoSourcesStore.selectorSelectedSeriesId !== selectedId
     || protoSourcesStore.selectorDetailError
-    || protoSourcesStore.selectorDetail?.item.series_id !== selectedId
+    || !isSelectorDetailCurrent(protoSourcesStore)
   ) return
   protoSourcesStore.selectProto(selectedId)
-  await loadSelectedPlots()
+  const { start, stop } = protoSourcesStore.selectorQuery
+  await loadSelectedPlots(selectedId, start, stop, preserveExistingData)
 }
 
 watch(selectedAlarmGroupId, () => {
@@ -619,6 +638,7 @@ async function onProtoSelect(protoItem: { id: string } | null): Promise<void> {
     // Same-ID click keeps cached detail, alarms, charts and the current page; only a real change resets them.
     if (previousId !== protoItem.id) {
       selectionEpoch += 1
+      invalidateProtoTimeseriesRequests()
       protoTimeseriesStore.plotData = {}
       protoTimeseriesStore.anomalyIntervals = []
       frequencyStore.clear()
@@ -629,6 +649,7 @@ async function onProtoSelect(protoItem: { id: string } | null): Promise<void> {
     await loadSelection()
   } else {
     selectionEpoch += 1
+    invalidateProtoTimeseriesRequests()
     protoSourcesStore.selectProto(null)
     protoSourcesStore.selectSelectorSeries(null)
     protoTimeseriesStore.plotData = {}
@@ -637,28 +658,54 @@ async function onProtoSelect(protoItem: { id: string } | null): Promise<void> {
   }
 }
 
-async function softReload(): Promise<void> {
+async function softReload(liveWindow = false): Promise<void> {
+  await runSoftReload(++softReloadIntent, liveWindow)
+}
+
+/** Latest-window-intent counter; only the newest soft reload may publish after an await. */
+let softReloadIntent = 0
+
+/**
+ * True while this reload is still the newest window intent. A captured rolling window
+ * must also never publish once the app left actual live mode (a newer manual range).
+ */
+function isCurrentWindowIntent(intent: number, liveWindow: boolean): boolean {
+  return !unmounted && intent === softReloadIntent && (!liveWindow || appStore.liveMode)
+}
+
+async function runSoftReload(intent: number, liveWindow: boolean): Promise<void> {
   const params = appStore.freshApiTimeParams()
   lastFetchParams.value = params
   chartTimeRange.value = params
   const { start, stop } = params
   await alarmsStore.fetchGroups({ module: undefined }, { start, stop })
-  if (unmounted) return
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   await ensureExplicitGroup()
-  if (unmounted) return
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   const patch = {
     start,
     stop,
     include_silent_profiled: protoTimeseriesStore.showSilentProfiled,
     ...currentAlarmScope(),
   }
+  const nonWindowChanged = Object.entries(patch).some(([key, value]) =>
+    key !== 'start' && key !== 'stop'
+      && JSON.stringify(protoSourcesStore.selectorQuery[key as keyof typeof protoSourcesStore.selectorQuery]) !== JSON.stringify(value),
+  )
   const changed = Object.entries(patch).some(([key, value]) =>
     JSON.stringify(protoSourcesStore.selectorQuery[key as keyof typeof protoSourcesStore.selectorQuery]) !== JSON.stringify(value),
   )
-  await protoSourcesStore.setSelectorQuery(patch)
-  if (unmounted) return
+  const rollingWindow = liveWindow && !nonWindowChanged
+    && isEquivalentRollingSelectorWindow(protoSourcesStore, start, stop)
+  // A request for the previous window must never apply once the window moves (manual or poll).
+  if (protoSourcesStore.selectorQuery.start !== start || protoSourcesStore.selectorQuery.stop !== stop) {
+    invalidateProtoTimeseriesRequests()
+  }
+  if (rollingWindow) await refreshSelectorWindow(protoSourcesStore, start, stop)
+  else await protoSourcesStore.setSelectorQuery(patch)
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   if (!changed) await protoSourcesStore.refreshSelectorPage()
-  if (!unmounted && protoSourcesStore.selectorSelectedSeriesId) await loadSelection()
+  if (isCurrentWindowIntent(intent, liveWindow) && protoSourcesStore.selectorSelectedSeriesId) await loadSelection(rollingWindow)
 }
 
 function onTimeUpdate(): void {
@@ -667,7 +714,7 @@ function onTimeUpdate(): void {
 
 async function pollLiveData(): Promise<void> {
   if (protoTimeseriesStore.isLoading) return
-  await softReload()
+  await softReload(true)
 }
 
 const liveEnabled = computed(() => appStore.liveMode)
@@ -678,7 +725,7 @@ watch(
   () => appStore.liveIntervalSeconds,
   () => {
     if (!appStore.liveMode) return
-    softReload()
+    softReload(true)
   },
 )
 
@@ -745,6 +792,7 @@ onMounted(() => {
  */
 onUnmounted(() => {
   unmounted = true
+  invalidateProtoTimeseriesRequests()
   frequencyStore.clear()
 })
 

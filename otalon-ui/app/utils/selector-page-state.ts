@@ -70,6 +70,7 @@ interface SelectorSequences {
 
 const sequences = new WeakMap<object, SelectorSequences>()
 const pageControllers = new WeakMap<object, AbortController>()
+const detailWindows = new WeakMap<object, { seriesId: string; start: string; stop: string }>()
 
 function getSequences(store: object): SelectorSequences {
   let value = sequences.get(store)
@@ -240,8 +241,72 @@ export async function setSelectorQuery(store: SelectorStoreContext, patch: Selec
   await loadSelectorPage(store, 0, store.selectorQuery.limit)
 }
 
+/** True only for a forward-moving range with the same elapsed duration. */
+function isEquivalentRollingRange(
+  previousStartIso: string,
+  previousStopIso: string,
+  nextStartIso: string,
+  nextStopIso: string,
+): boolean {
+  const previousStart = Date.parse(previousStartIso)
+  const previousStop = Date.parse(previousStopIso)
+  const nextStart = Date.parse(nextStartIso)
+  const nextStop = Date.parse(nextStopIso)
+  if (![previousStart, previousStop, nextStart, nextStop].every(Number.isFinite)) return false
+  return previousStart < previousStop
+    && nextStart < nextStop
+    && nextStart > previousStart
+    && nextStop > previousStop
+    && previousStop - previousStart === nextStop - nextStart
+}
+
+/** True only for a forward-moving window with the same elapsed duration. */
+export function isEquivalentRollingSelectorWindow(
+  store: SelectorStoreContext,
+  start: string,
+  stop: string,
+): boolean {
+  return isEquivalentRollingRange(store.selectorQuery.start, store.selectorQuery.stop, start, stop)
+}
+
+/**
+ * Refresh an equivalent rolling window without unmounting selector page rows, detail or
+ * identity. The retained alarm page belongs to the previous window and is cleared so it
+ * is never presented as current evidence while the new window's alarm page loads.
+ */
+export async function refreshSelectorWindow(
+  store: SelectorStoreContext,
+  start: string,
+  stop: string,
+): Promise<void> {
+  if (!isEquivalentRollingSelectorWindow(store, start, stop)) return
+
+  const sequence = getSequences(store)
+  sequence.query += 1
+  sequence.page += 1
+  sequence.window += 1
+  sequence.detail += 1
+  sequence.alarm += 1
+  pageControllers.get(store)?.abort()
+  pageControllers.delete(store)
+  store.selectorQuery.start = start
+  store.selectorQuery.stop = stop
+  store.selectorPageLoading = false
+  store.selectorPageError = null
+  store.selectorDetailLoading = false
+  store.selectorDetailError = null
+  store.selectorAlarmPage = null
+  store.selectorAlarmPageLoading = false
+  store.selectorAlarmPageError = null
+
+  await loadSelectorPage(store, store.selectorQuery.offset, store.selectorQuery.limit)
+}
+
 /** Fetch the exact selected key, then load its first scoped alarm page. */
-export async function loadSelectorDetail(store: SelectorStoreContext): Promise<void> {
+export async function loadSelectorDetail(
+  store: SelectorStoreContext,
+  options: { awaitAlarmPage?: boolean } = {},
+): Promise<void> {
   const seriesId = store.selectorSelectedSeriesId
   if (seriesId === null) return
 
@@ -268,8 +333,11 @@ export async function loadSelectorDetail(store: SelectorStoreContext): Promise<v
       return
     }
     store.selectorDetail = detail
+    detailWindows.set(store, { seriesId, start: query.start, stop: query.stop })
     store.selectorDetailLoading = false
-    await loadSelectorAlarmPage(store, 0, 100)
+    const alarmRequest = loadSelectorAlarmPage(store, 0, 100)
+    if (options.awaitAlarmPage !== false) await alarmRequest
+    else void alarmRequest
   } catch (error: unknown) {
     if (sequence.detail === request && sequence.selection === selectedRevision && sequence.window === windowRevision) {
       store.selectorDetailError = errorMessage(error)
@@ -279,6 +347,16 @@ export async function loadSelectorDetail(store: SelectorStoreContext): Promise<v
       store.selectorDetailLoading = false
     }
   }
+}
+
+/** Whether retained detail belongs to the selected identity and current window. */
+export function isSelectorDetailCurrent(store: SelectorStoreContext): boolean {
+  const detailWindow = detailWindows.get(store)
+  return !!detailWindow
+    && store.selectorSelectedSeriesId === detailWindow.seriesId
+    && store.selectorDetail?.item.series_id === detailWindow.seriesId
+    && store.selectorQuery.start === detailWindow.start
+    && store.selectorQuery.stop === detailWindow.stop
 }
 
 /** Load one selected-key evidence page with its producer-aggregated badge. */

@@ -147,6 +147,7 @@ import type { FeatureTimeseries, FeatureName, AnomalyInterval, EnvelopeMode } fr
 import type { AnomalyGroupItem } from '~/types/api'
 import { useMacSourcesStore } from '~/stores/macSourcesStore'
 import { useMacTimeseriesStore } from '~/stores/macTimeseriesStore'
+import { invalidateMacTimeseriesRequests } from '~/stores/macTimeseriesStore'
 import { useFrequencyStore } from '~/stores/frequencyStore'
 import { useAppStore } from '~/stores/appStore'
 import { useAlarmsStore } from '~/stores/alarmsStore'
@@ -155,6 +156,12 @@ import { provideChatContext } from '~/composables/useChatContext'
 import { buildMacTimeseriesContribution, buildTimeseriesSummary } from '~/utils/chatContext'
 import type { FeatureToggleDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
 import { useDisplaySettings } from '~/composables/useDisplaySettings'
+import {
+  isEquivalentRollingSelectorWindow,
+  isSelectorDetailCurrent,
+  loadSelectorDetail,
+  refreshSelectorWindow,
+} from '~/utils/selector-page-state'
 import {
   explicitAlarmGroupError,
   mergeScopeGroups,
@@ -412,13 +419,21 @@ function onPageRequest(request: { offset: number; limit: number; sortBy?: string
   }
 }
 
-async function loadSelectedPlots(): Promise<void> {
-  const seriesId = macSourcesStore.selectorSelectedSeriesId
-  // No new request may start after the page is gone or once the selection was emptied.
-  if (!seriesId || unmounted) return
-  const { start, stop } = lastFetchParams.value
+/**
+ * Request metrics/overlays for one validated selection and window (the window the exact
+ * detail was validated for, not `lastFetchParams`). Same-identity error preservation is
+ * owned by the store via `preserveOnError`; the page does not merge.
+ */
+async function loadSelectedPlots(
+  seriesId: string,
+  start: string,
+  stop: string,
+  preserveExistingData = false,
+): Promise<void> {
+  // No new request may start after the page is gone or once the selection changed.
+  if (unmounted || macSourcesStore.selectorSelectedSeriesId !== seriesId) return
   await Promise.allSettled([
-    macTimeseriesStore.fetchAllForMac(seriesId, start, stop),
+    macTimeseriesStore.fetchAllForMac(seriesId, start, stop, { preserveOnError: preserveExistingData }),
     frequencyStore.fetchProfile(seriesId, FREQUENCY_MODULE),
   ])
   // A stale continuation must not clear a NEWER selection's charts; only an emptied selection
@@ -435,13 +450,13 @@ let selectionEpoch = 0
 let selectionInflight: { key: string; promise: Promise<void> } | null = null
 
 /** Identical selection loads (same epoch, key, window and alarm scope) share one in-flight execution. */
-function loadSelection(): Promise<void> {
+function loadSelection(preserveExistingData = false): Promise<void> {
   const selectedId = macSourcesStore.selectorSelectedSeriesId
   if (!selectedId || unmounted) return Promise.resolve()
   const query = macSourcesStore.selectorQuery
-  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null])
+  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null, preserveExistingData])
   if (selectionInflight?.key === key) return selectionInflight.promise
-  const entry = { key, promise: runSelection(selectedId) }
+  const entry = { key, promise: runSelection(selectedId, preserveExistingData) }
   selectionInflight = entry
   const clear = (): void => {
     if (selectionInflight === entry) selectionInflight = null
@@ -450,27 +465,32 @@ function loadSelection(): Promise<void> {
   return entry.promise
 }
 
-async function runSelection(selectedId: string): Promise<void> {
+async function runSelection(selectedId: string, preserveExistingData = false): Promise<void> {
+  const epochAtStart = selectionEpoch
   const windowAtStart = `${macSourcesStore.selectorQuery.start}|${macSourcesStore.selectorQuery.stop}`
   // The store clears detail on selection/window change, so a matching cached detail is current for this window.
-  const detailCached = macSourcesStore.selectorDetail?.item.series_id === selectedId && !macSourcesStore.selectorDetailError
+  const detailCached = isSelectorDetailCurrent(macSourcesStore) && !macSourcesStore.selectorDetailError
   if (!detailCached) {
-    await macSourcesStore.loadSelectorDetail()
+    await loadSelectorDetail(macSourcesStore, { awaitAlarmPage: false })
   } else if (
     (!macSourcesStore.selectorAlarmPage || macSourcesStore.selectorAlarmPageError)
     && !macSourcesStore.selectorAlarmPageLoading
   ) {
-    await macSourcesStore.loadSelectorAlarmPage(0, 100)
+    void macSourcesStore.loadSelectorAlarmPage(0, 100)
   }
+  // Metrics depend only on the exact detail (the alarm page is not awaited), for the same
+  // epoch (A->B->A bumps it), selection and window.
   if (
     unmounted
+    || selectionEpoch !== epochAtStart
     || `${macSourcesStore.selectorQuery.start}|${macSourcesStore.selectorQuery.stop}` !== windowAtStart
     || macSourcesStore.selectorSelectedSeriesId !== selectedId
     || macSourcesStore.selectorDetailError
-    || macSourcesStore.selectorDetail?.item.series_id !== selectedId
+    || !isSelectorDetailCurrent(macSourcesStore)
   ) return
   macSourcesStore.selectMac(selectedId)
-  await loadSelectedPlots()
+  const { start, stop } = macSourcesStore.selectorQuery
+  await loadSelectedPlots(selectedId, start, stop, preserveExistingData)
 }
 
 watch(selectedAlarmGroupId, () => {
@@ -605,6 +625,7 @@ async function onMacSelect(macItem: { mac: string } | null): Promise<void> {
     // Same-ID click keeps cached detail, alarms and charts; only a real selection change clears them.
     if (previousId !== macItem.mac) {
       selectionEpoch += 1
+      invalidateMacTimeseriesRequests()
       macTimeseriesStore.plotData = {}
       macTimeseriesStore.anomalyIntervals = []
       frequencyStore.clear()
@@ -612,6 +633,7 @@ async function onMacSelect(macItem: { mac: string } | null): Promise<void> {
     await loadSelection()
   } else {
     selectionEpoch += 1
+    invalidateMacTimeseriesRequests()
     macSourcesStore.selectMac(null)
     macSourcesStore.selectSelectorSeries(null)
     macTimeseriesStore.plotData = {}
@@ -620,28 +642,54 @@ async function onMacSelect(macItem: { mac: string } | null): Promise<void> {
   }
 }
 
-async function softReload(): Promise<void> {
+async function softReload(liveWindow = false): Promise<void> {
+  await runSoftReload(++softReloadIntent, liveWindow)
+}
+
+/** Latest-window-intent counter; only the newest soft reload may publish after an await. */
+let softReloadIntent = 0
+
+/**
+ * True while this reload is still the newest window intent. A captured rolling window
+ * must also never publish once the app left actual live mode (a newer manual range).
+ */
+function isCurrentWindowIntent(intent: number, liveWindow: boolean): boolean {
+  return !unmounted && intent === softReloadIntent && (!liveWindow || appStore.liveMode)
+}
+
+async function runSoftReload(intent: number, liveWindow: boolean): Promise<void> {
   const params = appStore.freshApiTimeParams()
   lastFetchParams.value = params
   chartTimeRange.value = params
   const { start, stop } = params
   await alarmsStore.fetchGroups({ module: undefined }, { start, stop })
-  if (unmounted) return
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   await ensureExplicitGroup()
-  if (unmounted) return
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   const patch = {
     start,
     stop,
     include_silent_profiled: macTimeseriesStore.showSilentProfiled,
     ...currentAlarmScope(),
   }
+  const nonWindowChanged = Object.entries(patch).some(([key, value]) =>
+    key !== 'start' && key !== 'stop'
+      && JSON.stringify(macSourcesStore.selectorQuery[key as keyof typeof macSourcesStore.selectorQuery]) !== JSON.stringify(value),
+  )
   const changed = Object.entries(patch).some(([key, value]) =>
     JSON.stringify(macSourcesStore.selectorQuery[key as keyof typeof macSourcesStore.selectorQuery]) !== JSON.stringify(value),
   )
-  await macSourcesStore.setSelectorQuery(patch)
-  if (unmounted) return
+  const rollingWindow = liveWindow && !nonWindowChanged
+    && isEquivalentRollingSelectorWindow(macSourcesStore, start, stop)
+  // A request for the previous window must never apply once the window moves (manual or poll).
+  if (macSourcesStore.selectorQuery.start !== start || macSourcesStore.selectorQuery.stop !== stop) {
+    invalidateMacTimeseriesRequests()
+  }
+  if (rollingWindow) await refreshSelectorWindow(macSourcesStore, start, stop)
+  else await macSourcesStore.setSelectorQuery(patch)
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   if (!changed) await macSourcesStore.refreshSelectorPage()
-  if (!unmounted && macSourcesStore.selectorSelectedSeriesId) await loadSelection()
+  if (isCurrentWindowIntent(intent, liveWindow) && macSourcesStore.selectorSelectedSeriesId) await loadSelection(rollingWindow)
 }
 
 function onTimeUpdate(): void {
@@ -650,7 +698,7 @@ function onTimeUpdate(): void {
 
 async function pollLiveData(): Promise<void> {
   if (macTimeseriesStore.isLoading) return
-  await softReload()
+  await softReload(true)
 }
 
 const liveEnabled = computed(() => appStore.liveMode)
@@ -661,7 +709,7 @@ watch(
   () => appStore.liveIntervalSeconds,
   () => {
     if (!appStore.liveMode) return
-    softReload()
+    softReload(true)
   },
 )
 
@@ -715,6 +763,7 @@ onMounted(() => {
  */
 onUnmounted(() => {
   unmounted = true
+  invalidateMacTimeseriesRequests()
   frequencyStore.clear()
 })
 

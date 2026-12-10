@@ -31,6 +31,26 @@ export const PROTO_DEFAULT_FEATURES = [
   'proto_unique_mac_pairs',
 ] as const
 
+let plotRequestSequence = 0
+
+/**
+ * Token of the newest `fetchAllForProto` call. A superseded call must not flip
+ * `isLoading` off while the newer call is still in flight, otherwise the live
+ * poll guard (`if (isLoading) return`) would admit overlapping loads.
+ * Invalidation deliberately does not bump this, so the latest call always
+ * releases `isLoading` even when its results were discarded.
+ */
+let loadSequence = 0
+
+/** Identity (series id) of the data last applied per store, so preserve-on-error never merges across identities. */
+const appliedPlotIdentity = new WeakMap<object, string>()
+
+const PLOT_ERROR_PREFIX = 'Failed to fetch some protocol features: '
+
+export function invalidateProtoTimeseriesRequests(): void {
+  plotRequestSequence += 1
+}
+
 export interface ProtoTimeseriesState {
   plotData: Record<string, TimeseriesWithBoundsItem[]>
   anomalyIntervals: AlarmIntervalItem[]
@@ -165,15 +185,34 @@ export const useProtoTimeseriesStore = defineStore('protoTimeseries', {
      * @param start - ISO 8601 UTC start timestamp.
      * @param stop - ISO 8601 UTC stop timestamp.
      */
-    async fetchPlotData(seriesId: string, features: string[], start: string, stop: string): Promise<void> {
+    async fetchPlotData(
+      seriesId: string,
+      features: string[],
+      start: string,
+      stop: string,
+      options: { preserveOnError?: boolean } = {},
+    ): Promise<void> {
+      const requestId = ++plotRequestSequence
+
+      // Genuinely cold: nothing is plotted yet, so each successful feature may be
+      // published as it settles. A warm refresh stays one atomic swap.
+      const cold = Object.keys(this.plotData).length === 0
+
       const results = await Promise.allSettled(
         features.map(async (feature) => {
           const response = await $fetch<TimeseriesWithBoundsResponse>('/api/v1/anomalies/proto/bounds', {
             params: { series_id: seriesId, metric: feature, start, stop, sample_max_points: this.sampleMaxPoints },
           })
-           return { feature, data: response.data as TimeseriesWithBoundsItem[], response }
+          const data = response.data as TimeseriesWithBoundsItem[]
+          // Only the still-newest request owns the store (never a superseded A->B->A one).
+          if (cold && requestId === plotRequestSequence) {
+            this.plotData = { ...this.plotData, [feature]: data }
+            appliedPlotIdentity.set(this, seriesId)
+          }
+          return { feature, data, response }
         }),
       )
+      if (requestId !== plotRequestSequence) return
 
       const newPlotData: Record<string, TimeseriesWithBoundsItem[]> = {}
       const errors: string[] = []
@@ -189,24 +228,40 @@ export const useProtoTimeseriesStore = defineStore('protoTimeseries', {
         }
       }
 
-      this.plotData = newPlotData
+      // Same-identity error preservation lives here only (pages pass the option
+      // and do not merge); never merge series from another selected protocol.
+      const previousIdentity = appliedPlotIdentity.get(this)
+      const sameIdentity = previousIdentity === undefined || previousIdentity === seriesId
+      // Cold loads have nothing to preserve; newPlotData restores requested order.
+      this.plotData = !cold && options.preserveOnError && errors.length > 0 && sameIdentity
+        ? { ...this.plotData, ...newPlotData }
+        : newPlotData
+      appliedPlotIdentity.set(this, seriesId)
 
-      if (errors.length > 0) {
-        this.error = `Failed to fetch some protocol features: ${errors.join('; ')}`
-      }
+      // Own only the plot-fetch error: a concurrent anomaly-interval (or feature)
+      // error must be neither cleared by a successful plot read nor overwritten.
+      const plotError = errors.length > 0 ? `${PLOT_ERROR_PREFIX}${errors.join('; ')}` : null
+      const foreign = this.error && !this.error.startsWith(PLOT_ERROR_PREFIX) ? this.error : null
+      this.error = plotError ? (foreign ? `${plotError}; ${foreign}` : plotError) : foreign
     },
 
     /**
      * Fetch anomaly alarm intervals for a specific protocol series.
      */
     async fetchAnomalyIntervals(seriesId: string, start: string, stop: string): Promise<void> {
+      const requestId = plotRequestSequence
       try {
         const response = await $fetch<AlarmIntervalsResponse>('/api/v1/anomalies/proto/intervals', {
           params: { series_id: seriesId, start, stop },
         })
+        if (requestId !== plotRequestSequence) return
         this.anomalyIntervals = response.data
       } catch (error: unknown) {
-        this.error = `Failed to fetch protocol anomaly intervals: ${extractErrorMessage(error)}`
+        if (requestId !== plotRequestSequence) return
+        // Append rather than overwrite so a plot-fetch error is never masked.
+        const message = `Failed to fetch protocol anomaly intervals: ${extractErrorMessage(error)}`
+        if (!this.error) this.error = message
+        else if (!this.error.includes(message)) this.error = `${this.error}; ${message}`
       }
     },
 
@@ -217,7 +272,13 @@ export const useProtoTimeseriesStore = defineStore('protoTimeseries', {
     /**
      * Fetch all data for a protocol: plot data and anomaly intervals in parallel.
      */
-    async fetchAllForProto(seriesId: string, start: string, stop: string): Promise<void> {
+    async fetchAllForProto(
+      seriesId: string,
+      start: string,
+      stop: string,
+      options: { preserveOnError?: boolean } = {},
+    ): Promise<void> {
+      const loadId = ++loadSequence
       this.isLoading = true
       this.error = null
 
@@ -238,7 +299,7 @@ export const useProtoTimeseriesStore = defineStore('protoTimeseries', {
             ]
 
       await Promise.allSettled([
-        this.fetchPlotData(seriesId, features, start, stop),
+        this.fetchPlotData(seriesId, features, start, stop, options),
         this.fetchAnomalyIntervals(seriesId, start, stop),
       ])
 
@@ -246,7 +307,7 @@ export const useProtoTimeseriesStore = defineStore('protoTimeseries', {
         this.visibleFeatures = Object.keys(this.plotData)
       }
 
-      this.isLoading = false
+      if (loadId === loadSequence) this.isLoading = false
     },
 
     setVisibleFeatures(features: string[]): void {

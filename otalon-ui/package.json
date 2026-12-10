@@ -15,6 +15,7 @@
     "postinstall": "nuxt prepare",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:browser": "playwright test",
     "lint": "eslint .",
     "typecheck": "node scripts/typecheck.mjs",
     "typecheck:raw": "vue-tsc --build --force tsconfig.json"

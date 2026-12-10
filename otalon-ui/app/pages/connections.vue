@@ -152,6 +152,7 @@ import type { AnomalyGroupItem } from '~/types/api'
 import { useConnectionsStore } from '~/stores/connectionsStore'
 import { useFrequencyStore } from '~/stores/frequencyStore'
 import { useTimeseriesStore } from '~/stores/timeseriesStore'
+import { invalidateTimeseriesRequests } from '~/stores/timeseriesStore'
 import { useAlarmsStore } from '~/stores/alarmsStore'
 import { useDeviceLookup } from '~/composables/useDeviceLookup'
 import { useAppStore } from '~/stores/appStore'
@@ -170,6 +171,12 @@ import {
 } from '~/utils/selector-consumer'
 import { useDisplaySettings } from '~/composables/useDisplaySettings'
 import type { FeatureToggleDefinition } from '~/components/shared/DisplaySettingsDialog.vue'
+import {
+  isEquivalentRollingSelectorWindow,
+  isSelectorDetailCurrent,
+  loadSelectorDetail,
+  refreshSelectorWindow,
+} from '~/utils/selector-page-state'
 
 definePageMeta({
   title: 'Connections',
@@ -578,13 +585,24 @@ function onPageRequest(request: { offset: number; limit: number; sortBy?: string
   }
 }
 
-async function loadSelectedPlots(): Promise<void> {
-  const seriesId = connectionsStore.selectorSelectedSeriesId
+/**
+ * Request metrics/overlays for one validated selection and window.
+ *
+ * The window is the one the exact detail was validated for (the selector query),
+ * never `lastFetchParams`, which a concurrent manual change or poll may already
+ * have advanced. Same-identity error preservation is owned by the store via
+ * `preserveOnError`; the page does not merge.
+ */
+async function loadSelectedPlots(
+  seriesId: string,
+  start: string,
+  stop: string,
+  preserveExistingData = false,
+): Promise<void> {
   // No new request may start after the page is gone or once the selection was emptied.
-  if (!seriesId || unmounted) return
-  const { start, stop } = lastFetchParams.value
+  if (unmounted || connectionsStore.selectorSelectedSeriesId !== seriesId) return
   await Promise.allSettled([
-    timeseriesStore.fetchAllForUci(seriesId, start, stop),
+    timeseriesStore.fetchAllForUci(seriesId, start, stop, { preserveOnError: preserveExistingData }),
     frequencyStore.fetchProfile(seriesId),
   ])
   // A stale continuation must not clear a NEWER selection's charts; only an emptied selection clears.
@@ -600,13 +618,13 @@ let selectionEpoch = 0
 let selectionInflight: { key: string; promise: Promise<void> } | null = null
 
 /** Identical selection loads (same epoch, key, window and alarm scope) share one in-flight execution. */
-function loadSelection(): Promise<void> {
+function loadSelection(preserveExistingData = false): Promise<void> {
   const selectedId = connectionsStore.selectorSelectedSeriesId
   if (!selectedId || unmounted) return Promise.resolve()
   const query = connectionsStore.selectorQuery
-  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null])
+  const key = JSON.stringify([selectionEpoch, selectedId, query.start, query.stop, query.alarm_group_ids ?? null, query.alarm_group_id ?? null, preserveExistingData])
   if (selectionInflight?.key === key) return selectionInflight.promise
-  const entry = { key, promise: runSelection(selectedId) }
+  const entry = { key, promise: runSelection(selectedId, preserveExistingData) }
   selectionInflight = entry
   const clear = (): void => {
     if (selectionInflight === entry) selectionInflight = null
@@ -615,26 +633,33 @@ function loadSelection(): Promise<void> {
   return entry.promise
 }
 
-async function runSelection(selectedId: string): Promise<void> {
+async function runSelection(selectedId: string, preserveExistingData = false): Promise<void> {
+  const epochAtStart = selectionEpoch
   const windowAtStart = `${connectionsStore.selectorQuery.start}|${connectionsStore.selectorQuery.stop}`
   // The store clears detail on selection/window change, so a matching cached detail is current for this window.
-  const detailCached = connectionsStore.selectorDetail?.item.series_id === selectedId && !connectionsStore.selectorDetailError
+  const detailCached = isSelectorDetailCurrent(connectionsStore) && !connectionsStore.selectorDetailError
   if (!detailCached) {
-    await connectionsStore.loadSelectorDetail()
+    // The scoped alarm page is started by the store after detail applies but is NOT awaited:
+    // metrics/overlays depend only on the exact detail, not on alarm-page completion.
+    await loadSelectorDetail(connectionsStore, { awaitAlarmPage: false })
   } else if (
     (!connectionsStore.selectorAlarmPage || connectionsStore.selectorAlarmPageError)
     && !connectionsStore.selectorAlarmPageLoading
   ) {
-    await connectionsStore.loadSelectorAlarmPage(0, 100)
+    void connectionsStore.loadSelectorAlarmPage(0, 100)
   }
+  // Start metrics only for the same epoch (A->B->A bumps it), selection and window, and only
+  // while the retained detail is current for exactly that identity and window.
   if (
     unmounted
+    || selectionEpoch !== epochAtStart
     || `${connectionsStore.selectorQuery.start}|${connectionsStore.selectorQuery.stop}` !== windowAtStart
     || connectionsStore.selectorSelectedSeriesId !== selectedId
     || connectionsStore.selectorDetailError
-    || connectionsStore.selectorDetail?.item.series_id !== selectedId
+    || !isSelectorDetailCurrent(connectionsStore)
   ) return
-  await loadSelectedPlots()
+  const { start, stop } = connectionsStore.selectorQuery
+  await loadSelectedPlots(selectedId, start, stop, preserveExistingData)
 }
 
 watch(selectedAlarmGroupId, () => {
@@ -726,6 +751,7 @@ async function onConnectionSelect(connection: Connection | null): Promise<void> 
     // Same-ID click keeps cached detail, alarms and charts; only a real selection change clears them.
     if (previousId !== connection.uci) {
       selectionEpoch += 1
+      invalidateTimeseriesRequests()
       timeseriesStore.plotData = {}
       timeseriesStore.anomalyIntervals = []
       frequencyStore.clear()
@@ -733,6 +759,7 @@ async function onConnectionSelect(connection: Connection | null): Promise<void> 
     await loadSelection()
   } else {
     selectionEpoch += 1
+    invalidateTimeseriesRequests()
     connectionsStore.selectConnection(null)
     connectionsStore.selectSelectorSeries(null)
     timeseriesStore.plotData = {}
@@ -747,7 +774,13 @@ async function onConnectionSelect(connection: Connection | null): Promise<void> 
  * window so the operator immediately sees the active-port data.
  */
 function onSiblingJump(uci: string): void {
-  if (connectionsStore.selectorSelectedSeriesId !== uci) selectionEpoch += 1
+  if (connectionsStore.selectorSelectedSeriesId !== uci) {
+    selectionEpoch += 1
+    invalidateTimeseriesRequests()
+    timeseriesStore.plotData = {}
+    timeseriesStore.anomalyIntervals = []
+    frequencyStore.clear()
+  }
   connectionsStore.selectConnection(uci)
   connectionsStore.selectSelectorSeries(uci)
   void loadSelection()
@@ -757,25 +790,52 @@ function onSiblingJump(uci: string): void {
  * Soft reload: refresh data without setting isLoading, preventing UI flicker.
  * Used when switching live intervals where the layout should stay stable.
  */
-async function softReload(): Promise<void> {
+async function softReload(liveWindow = false): Promise<void> {
+  await runSoftReload(++softReloadIntent, liveWindow)
+}
+
+/** Latest-window-intent counter; only the newest soft reload may publish after an await. */
+let softReloadIntent = 0
+
+/**
+ * True while this reload is still the newest window intent. A captured rolling window
+ * must also never publish once the app left actual live mode (a newer manual range).
+ */
+function isCurrentWindowIntent(intent: number, liveWindow: boolean): boolean {
+  return !unmounted && intent === softReloadIntent && (!liveWindow || appStore.liveMode)
+}
+
+async function runSoftReload(intent: number, liveWindow: boolean): Promise<void> {
   const { start, stop } = applyCurrentWindow()
   await alarmsStore.fetchGroups({}, { start, stop })
-  if (unmounted) return
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   await ensureExplicitGroup()
-  if (unmounted) return
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   const patch = {
     start,
     stop,
     include_silent_profiled: connectionsStore.showSilentProfiled,
     ...currentAlarmScope(),
   }
+  const nonWindowChanged = Object.entries(patch).some(([key, value]) =>
+    key !== 'start' && key !== 'stop'
+      && JSON.stringify(connectionsStore.selectorQuery[key as keyof typeof connectionsStore.selectorQuery]) !== JSON.stringify(value),
+  )
   const changed = Object.entries(patch).some(([key, value]) =>
     JSON.stringify(connectionsStore.selectorQuery[key as keyof typeof connectionsStore.selectorQuery]) !== JSON.stringify(value),
   )
-  await connectionsStore.setSelectorQuery(patch)
-  if (unmounted) return
+  const rollingWindow = liveWindow && !nonWindowChanged
+    && isEquivalentRollingSelectorWindow(connectionsStore, start, stop)
+  // A request for the previous window must never apply once the window moves, whether by
+  // manual change or poll; the load below re-requests for the new window.
+  if (connectionsStore.selectorQuery.start !== start || connectionsStore.selectorQuery.stop !== stop) {
+    invalidateTimeseriesRequests()
+  }
+  if (rollingWindow) await refreshSelectorWindow(connectionsStore, start, stop)
+  else await connectionsStore.setSelectorQuery(patch)
+  if (!isCurrentWindowIntent(intent, liveWindow)) return
   if (!changed) await connectionsStore.refreshSelectorPage()
-  if (!unmounted && connectionsStore.selectorSelectedSeriesId) await loadSelection()
+  if (isCurrentWindowIntent(intent, liveWindow) && connectionsStore.selectorSelectedSeriesId) await loadSelection(rollingWindow)
 }
 
 /**
@@ -791,7 +851,7 @@ function onTimeUpdate(): void {
  */
 async function pollLiveData(): Promise<void> {
   if (timeseriesStore.isLoading) return
-  await softReload()
+  await softReload(true)
 }
 
 const liveEnabled = computed(() => appStore.liveMode)
@@ -803,7 +863,7 @@ watch(
   () => appStore.liveIntervalSeconds,
   () => {
     if (!appStore.liveMode) return
-    softReload()
+    softReload(true)
   },
 )
 
@@ -887,6 +947,7 @@ onMounted(() => {
  */
 onUnmounted(() => {
   unmounted = true
+  invalidateTimeseriesRequests()
   frequencyStore.clear()
 })
 

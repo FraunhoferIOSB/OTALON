@@ -12,6 +12,9 @@
       <div v-if="showNoSpreadHint" class="text-caption text-muted">
         No min/max spread in this window — select a longer time range
       </div>
+      <div v-if="renderFailed" class="text-caption text-negative" role="alert" data-testid="plot-render-error">
+        Chart could not be drawn; the display may be out of date. Retrying on the next update.
+      </div>
     </q-card-section>
     <q-card-section class="q-pa-none card-chart">
       <ClientOnly>
@@ -70,24 +73,43 @@ const props = withDefaults(
 
 const $q = useQuasar()
 const chartRef = ref<HTMLElement | null>(null)
+/** True while the most recent render attempt failed (lazy import or setOption). */
+const renderFailed = ref(false)
 const sharedCrosshair = useSharedCrosshair()
 const GRID_LEFT = 50
 const GRID_RIGHT = 12
 const GRID_TOP = 8
 // Loosely typed at the boundary: echarts' ECharts type is loaded lazily
-// inside initChart(), so the instance is duck-typed to the operations we
+// inside renderChart(), so the instance is duck-typed to the operations we
 // actually perform on it.
 interface EChartsInstance {
-  setOption: (opt: unknown) => void
+  setOption: (opt: unknown, settings?: unknown) => void
   resize: () => void
   dispose: () => void
+  getDom?: () => HTMLElement | undefined
   getZr?: () => {
     on: (event: string, handler: (event: { offsetX: number }) => void) => void
   }
   dispatchAction?: (action: unknown) => void
 }
 
+type EChartsModule = { init: (el: HTMLElement) => EChartsInstance }
+
+/**
+ * One ECharts instance (one canvas) lives for the lifetime of the component.
+ * Data, anomaly, time-range and theme updates are applied with `setOption`;
+ * the instance is only disposed on unmount (or if its DOM host was replaced).
+ */
 let chartInstance: EChartsInstance | null = null
+let chartHost: HTMLElement | null = null
+let echartsModule: EChartsModule | null = null
+let disposed = false
+let renderQueued = false
+let activeRender: Promise<void> | null = null
+let rerunRequested = false
+
+/** Current x-axis bounds, read by the crosshair handlers registered once per instance. */
+const axisBounds: { min: number | undefined; max: number | undefined } = { min: undefined, max: undefined }
 
 const SPREAD_EPSILON = 1e-9
 
@@ -209,18 +231,50 @@ function extendBoundsToChartRange(
   }
 }
 
-async function initChart(): Promise<void> {
-  if (!chartRef.value || !props.data || props.data.length === 0) return
-
-  const echarts = await import('echarts')
+function releaseChart(): void {
   if (chartInstance) {
     chartInstance.dispose()
+    chartInstance = null
   }
+  if (chartHost) {
+    // @ts-expect-error __echartsInstance is test-only
+    chartHost.__echartsInstance = undefined
+    chartHost = null
+  }
+}
 
-  chartInstance = echarts.init(chartRef.value)
+/** Create the single instance for the current host and bind its zrender handlers once. */
+function createChart(echarts: EChartsModule, host: HTMLElement): EChartsInstance {
+  const instance = echarts.init(host)
+  chartInstance = instance
+  chartHost = host
   // Expose instance for E2E tests (non-standard, test-only)
   // @ts-expect-error __echartsInstance is not in HTMLElement type
-  if (chartRef.value) chartRef.value.__echartsInstance = chartInstance
+  host.__echartsInstance = instance
+  bindCrosshairHandlers(instance)
+  return instance
+}
+
+async function renderChart(): Promise<void> {
+  if (disposed || !chartRef.value) return
+  // Nothing to draw and nothing to clear: do not create an empty chart.
+  if (!chartInstance && (!props.data || props.data.length === 0)) {
+    renderFailed.value = false
+    return
+  }
+
+  if (!echartsModule) {
+    echartsModule = (await import('echarts')) as unknown as EChartsModule
+  }
+  // Props, DOM host and teardown state are re-read after the async import.
+  const host = chartRef.value
+  if (disposed || !host) return
+
+  if (chartInstance) {
+    const dom = chartInstance.getDom?.()
+    if (dom && dom !== host) releaseChart()
+  }
+  const instance = chartInstance ?? createChart(echartsModule, host)
   const colors = getChartColors()
 
   const times = props.data.map((p) => p.time)
@@ -493,26 +547,26 @@ async function initChart(): Promise<void> {
     ],
   }
 
-  chartInstance.setOption(option)
-  registerCrosshairBridge(chartInstance, xMin, xMax)
+  // `replaceMerge` swaps the series list (so removed bounds/envelope/violations/
+  // markArea do not linger) and the x axis (so a dropped min/max is not retained
+  // by merge semantics), while the instance, canvas and remaining component
+  // state (tooltip, axis pointer, y axis) stay in place. There is no dataZoom.
+  axisBounds.min = xMin
+  axisBounds.max = xMax
+  instance.setOption(option, { replaceMerge: ['series', 'xAxis'] })
+  renderFailed.value = false
 }
 
 /**
- * Wire this chart into the shared crosshair bus.
+ * Bind this chart's zrender handlers to the shared crosshair bus.
  *
- * Publishes the hovered timestamp to sibling plots and the rhythm lane, and
- * renders this chart's own pointer when a sibling publishes.
- *
- * `initChart()` disposes and re-creates the ECharts instance on every data
- * refresh, so the zrender handler is bound to a fresh instance each time and
- * cannot accumulate. The window listener is owned by `subscribe()`, which
- * releases it via `onScopeDispose`.
+ * Publishes the hovered timestamp to sibling plots and the rhythm lane.
+ * Called exactly once per ECharts instance (from `createChart`). The handlers
+ * read the current axis bounds from `axisBounds`, so a refresh that moves the
+ * window never needs to re-register them. Receiving siblings' pointers is done
+ * by the setup-time `sharedCrosshair.subscribe` below.
  */
-function registerCrosshairBridge(
-  instance: EChartsInstance,
-  xMin: number | undefined,
-  xMax: number | undefined,
-): void {
+function bindCrosshairHandlers(instance: EChartsInstance): void {
   const toPixelRatio = (offsetX: number): number => {
     const width = chartRef.value?.clientWidth ?? 0
     const span = Math.max(1, width - GRID_LEFT - GRID_RIGHT)
@@ -521,97 +575,108 @@ function registerCrosshairBridge(
 
   const zr = instance.getZr?.()
   zr?.on('mousemove', (event) => {
-    if (!sharedCrosshair.enabled.value || xMin === undefined || xMax === undefined) return
-    sharedCrosshair.publish(xMin + toPixelRatio(event.offsetX) * (xMax - xMin))
+    const { min, max } = axisBounds
+    if (instance !== chartInstance || !sharedCrosshair.enabled.value || min === undefined || max === undefined) return
+    sharedCrosshair.publish(min + toPixelRatio(event.offsetX) * (max - min))
   })
   // Clear the shared pointer when the cursor leaves this chart, otherwise the
   // dashed line stays frozen at its last position in every sibling plot.
   zr?.on('globalout', () => {
-    if (!sharedCrosshair.enabled.value) return
+    if (instance !== chartInstance || !sharedCrosshair.enabled.value) return
     sharedCrosshair.publish(null)
-  })
-
-  sharedCrosshair.subscribe((time) => {
-    if (time === null) {
-      instance.dispatchAction?.({ type: 'hideTip' })
-      instance.dispatchAction?.({ type: 'updateAxisPointer', currTrigger: 'leave' })
-      return
-    }
-    if (xMin === undefined || xMax === undefined) return
-    const width = chartRef.value?.clientWidth ?? 0
-    const span = Math.max(0, width - GRID_LEFT - GRID_RIGHT)
-    const pixel = GRID_LEFT + ((time - xMin) / (xMax - xMin)) * span
-    // `currTrigger: 'mousemove'` is required: without it ECharts keeps the
-    // pointer status at 'hide' and no line is drawn in charts that are not
-    // themselves under the cursor.
-    instance.dispatchAction?.({
-      type: 'updateAxisPointer',
-      currTrigger: 'mousemove',
-      x: pixel,
-      y: GRID_TOP + 1,
-    })
   })
 }
 
-onMounted(() => {
-  nextTick(() => {
-    initChart()
+// The shared-bus subscription is registered synchronously during setup so that
+// `subscribe()`'s `onScopeDispose` attaches to this component's scope (it would
+// be a no-op if called after an `await`, e.g. from the lazy echarts import). The
+// callback reads the current chart instance and axis bounds at event time.
+sharedCrosshair.subscribe((time) => {
+  const current = chartInstance
+  if (disposed || !current) return
+  if (time === null) {
+    current.dispatchAction?.({ type: 'hideTip' })
+    current.dispatchAction?.({ type: 'updateAxisPointer', currTrigger: 'leave' })
+    return
+  }
+  const { min, max } = axisBounds
+  if (min === undefined || max === undefined) return
+  const width = chartRef.value?.clientWidth ?? 0
+  const span = Math.max(0, width - GRID_LEFT - GRID_RIGHT)
+  const pixel = GRID_LEFT + ((time - min) / (max - min)) * span
+  // `currTrigger: 'mousemove'` is required: without it ECharts keeps the
+  // pointer status at 'hide' and no line is drawn in charts that are not
+  // themselves under the cursor.
+  current.dispatchAction?.({
+    type: 'updateAxisPointer',
+    currTrigger: 'mousemove',
+    x: pixel,
+    y: GRID_TOP + 1,
   })
 })
 
-onBeforeUnmount(() => {
-  if (chartInstance) {
-    chartInstance.dispose()
-    chartInstance = null
+/**
+ * Coalesce every update source (data, anomalies, range, theme, envelope) into
+ * at most one render per tick. A render already in flight is followed by exactly
+ * one re-run so the latest props are always drawn, never a stale intermediate.
+ */
+function scheduleRender(): void {
+  if (disposed || renderQueued) return
+  renderQueued = true
+  void nextTick(() => {
+    renderQueued = false
+    // Queued callbacks can outlive the component; never touch a torn-down chart.
+    if (disposed) return
+    void runRender()
+  })
+}
+
+async function runRender(): Promise<void> {
+  if (activeRender) {
+    rerunRequested = true
+    return
   }
-  // @ts-expect-error __echartsInstance is test-only
-  if (chartRef.value) chartRef.value.__echartsInstance = undefined
+  activeRender = renderChart()
+    .catch(() => {
+      // A failed lazy import/render must not wedge the scheduler, and must not
+      // leave a stale/empty canvas looking current. The chart host and instance
+      // are kept; the next scheduled render retries and clears the status.
+      if (!disposed) renderFailed.value = true
+    })
+    .finally(() => {
+      activeRender = null
+      if (rerunRequested && !disposed) {
+        rerunRequested = false
+        void runRender()
+      }
+    })
+  await activeRender
+}
+
+onMounted(() => {
+  scheduleRender()
 })
 
-watch(
-  () => props.data,
-  () => {
-    nextTick(() => {
-      initChart()
-    })
-  },
-)
+onBeforeUnmount(() => {
+  disposed = true
+  renderQueued = false
+  rerunRequested = false
+  releaseChart()
+})
 
+// One coalescing watcher for all inputs. `timeRange` is observed by value so a
+// new object with identical bounds does not redraw.
 watch(
-  () => props.anomalyIntervals,
-  () => {
-    nextTick(() => {
-      initChart()
-    })
-  },
-)
-
-watch(
-  () => props.showEnvelope,
-  () => {
-    nextTick(() => {
-      initChart()
-    })
-  },
-)
-
-watch(
-  () => props.timeRange,
-  () => {
-    nextTick(() => {
-      initChart()
-    })
-  },
-  { deep: true },
-)
-
-watch(
-  () => $q.dark.isActive,
-  () => {
-    nextTick(() => {
-      initChart()
-    })
-  },
+  () => [
+    props.data,
+    props.anomalyIntervals,
+    props.showEnvelope,
+    props.forceScatter,
+    props.timeRange?.start,
+    props.timeRange?.stop,
+    $q.dark.isActive,
+  ],
+  () => scheduleRender(),
 )
 
 useResizeObserver(chartRef, () => {
