@@ -162,8 +162,18 @@ class FakeTimeseriesService:
     def __init__(self, influx: Any, settings: Any, postgres: FakePostgres) -> None:
         self._world = postgres.world
 
-    def list_ids(self, start: Any, stop: Any, *, nonzero: bool, fields: list[str], group_wildcards: bool) -> list[str]:
+    def list_ids(
+        self,
+        start: Any,
+        stop: Any,
+        *,
+        nonzero: bool,
+        fields: list[str],
+        group_wildcards: bool,
+        request_local_ip_cache: bool,
+    ) -> list[str]:
         assert group_wildcards is False
+        assert request_local_ip_cache is True
         return list(self._world.raw_ids)
 
 

@@ -339,20 +339,21 @@ describe.each(checkpointLanes)('required mounted $source checkpoint', (lane) => 
     } finally { ctx.wrapper.unmount() }
   })
 
-  it('preserves full ordered badge and detail while moving selected alarm pages', async () => {
+  it('preserves full ordered badge and detail on the first selected alarm page without pagination controls', async () => {
     const ctx = await checkpointMount(lane)
     try {
       const selected = ctx.store.selectorSelectedSeriesId
       const details = ctx.calls.filter((call) => call.url.endsWith('/selectors/detail')).length
-      const button = ctx.wrapper.findAll('button').find((entry) => entry.text() === 'Next alarms')
-      expect(button).toBeDefined()
-      await button!.trigger('click')
+      const alarmReads = ctx.calls.filter((call) => call.url.endsWith('/selectors/alarm-page')).length
+      // The Next alarms control was intentionally removed; the first page is final.
+      expect(ctx.wrapper.findAll('button').some((entry) => /alarms/i.test(entry.text()))).toBe(false)
       await checkpointSettle()
-      expect(ctx.store.selectorAlarmPage?.offset).toBe(100)
+      expect(ctx.store.selectorAlarmPage?.offset).toBe(0)
       expect(ctx.store.selectorAlarmPage?.items).toHaveLength(100)
       expect(ctx.store.selectorAlarmPage?.badge).toEqual({ features: ['first', 'shared', 'last'], state: 'NoBounds' })
       expect(ctx.store.selectorDetail?.item.series_id).toBe(selected)
       expect(ctx.calls.filter((call) => call.url.endsWith('/selectors/detail'))).toHaveLength(details)
+      expect(ctx.calls.filter((call) => call.url.endsWith('/selectors/alarm-page'))).toHaveLength(alarmReads)
       expect(ctx.wrapper.findComponent(SharedPanelSubjectHeading).props('affectedFeatures')).toEqual(['first', 'shared', 'last'])
     } finally { ctx.wrapper.unmount() }
   })
@@ -506,9 +507,8 @@ describe.each(checkpointLanes)('required mounted $source checkpoint', (lane) => 
       const selected = ctx.store.selectorSelectedSeriesId
       const detailReads = ctx.calls.filter((call) => call.url.endsWith('/selectors/detail')).length
       ctx.failures.set('/selectors/alarm-page', 'checkpoint-alarm-error')
-      const next = ctx.wrapper.findAll('button').find((entry) => entry.text() === 'Next alarms')
-      expect(next).toBeDefined()
-      await next!.trigger('click')
+      // No pagination button exists; induce the same failure through the store.
+      await ctx.store.loadSelectorAlarmPage(0, 100)
       await checkpointSettle()
       expect(ctx.store.selectorSelectedSeriesId).toBe(selected)
       expect(ctx.wrapper.find('.checkpoint-error').text()).toContain('checkpoint-alarm-error')

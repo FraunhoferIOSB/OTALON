@@ -88,11 +88,6 @@
                 :rhythm-anomaly="selectedAlarmRhythmAnomaly"
                 @reveal-feature="revealFeature"
               />
-              <div v-if="connectionsStore.selectorAlarmPage" class="row items-center q-gutter-xs q-px-sm">
-                <span class="text-caption text-muted">{{ connectionsStore.selectorAlarmPage.total }} alarms</span>
-                <q-btn flat dense label="Previous alarms" :disable="connectionsStore.selectorAlarmPage.offset <= 0 || connectionsStore.selectorAlarmPageLoading" @click="loadAlarmPage(Math.max(0, connectionsStore.selectorAlarmPage!.offset - connectionsStore.selectorAlarmPage!.limit))" />
-                <q-btn flat dense label="Next alarms" :disable="!connectionsStore.selectorAlarmPage.has_more || connectionsStore.selectorAlarmPageLoading" @click="loadAlarmPage(connectionsStore.selectorAlarmPage!.offset + connectionsStore.selectorAlarmPage!.limit)" />
-              </div>
               <ConnectionRhythmLane
                 v-if="connectionsStore.selectorSelectedSeriesId && displaySettings.featureToggles?.rhythmVisible"
                 :selected-uci="connectionsStore.selectorSelectedSeriesId"
@@ -565,10 +560,6 @@ async function updateAlarmScope(): Promise<void> {
   ) {
     await connectionsStore.loadSelectorAlarmPage(0, 100)
   }
-}
-
-function loadAlarmPage(offset: number): void {
-  void connectionsStore.loadSelectorAlarmPage(offset, connectionsStore.selectorAlarmPage?.limit ?? 100)
 }
 
 function onSelectorQuery(query: { source_q?: string; destination_q?: string; protocol_q?: string }): void {

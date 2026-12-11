@@ -12,8 +12,13 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 import pytest
+from otalon_common.uci import parser as parser_module
+from otalon_common.uci.parser import normalize_uci as common_normalize_uci
+from otalon_common.uci.parser import normalize_uci_batch
 
 from otalon_api.domain.time import time_policy
+from otalon_api.domain.topology.uci import normalize_uci as api_normalize_uci
+from otalon_api.services import timeseries_service as timeseries_service_module
 from otalon_api.services.source_timeseries_service import SourceTimeseriesService
 from otalon_api.services.timeseries_service import TimeseriesService
 
@@ -268,6 +273,159 @@ class _StubSettings:
 
     netcap_measurement = "network_metrics"
     netcap_id_tag = "uci"
+
+
+def _uci_with_ips(src_ip: str, dst_ip: str, proto: str = "Ethernet:IPv4:TCP") -> str:
+    return f"02:00:00:00:00:01/02:00:00:00:00:02/0/6/{src_ip}/{dst_ip}/1000/502/{proto}"
+
+
+_BATCH_EQUIVALENCE_IDS = [
+    _uci_with_ips("192.0.2.1", "192.0.2.2"),
+    _uci_with_ips("192.0.2.1", "192.0.2.2"),  # exact duplicate retained in place
+    _uci_with_ips("2001:0db8:0000:0000:0000:0000:0000:0001", "FE80:0:0:0:0:0:0:1"),
+    _uci_with_ips("2001:db8::1", "::1"),
+    _uci_with_ips("::ffff:1.2.3.4", "fe80::1%eth0"),
+    _uci_with_ips("999.1.1.1", "01.2.3.4"),  # malformed stays verbatim
+    _uci_with_ips("", ""),
+    _uci_with_ips(" 192.0.2.1", "192.0.2.1 "),  # whitespace is not trimmed
+    _uci_with_ips("192.0.2.9", "2001:DB8:0:0:0:0:0:2", "Ethernet:IPv6/TCP/HTTP"),  # protocol slashes
+    "aa:bb/cc:dd/0/6/10.0.0.1/10.0.0.2/1/2/Ethernet:IPv4:TCP/extra/segments/here",
+    "a/b",  # short UCI is padded exactly like parse_uci
+    "",
+    "////",
+    "x/y/z/6/2001:0DB8::0001",
+    _uci_with_ips("192.0.2.2", "192.0.2.1"),
+    _uci_with_ips("192.0.2.1", "192.0.2.2"),  # non-adjacent duplicate
+]
+
+
+@pytest.mark.unit
+class TestNormalizeUciBatch:
+    """Request-local batch normalizer is exactly equivalent to per-ID normalization."""
+
+    def test_equivalent_to_canonical_normalizer_for_every_shape(self):
+        expected = [common_normalize_uci(value) for value in _BATCH_EQUIVALENCE_IDS]
+
+        actual = normalize_uci_batch(_BATCH_EQUIVALENCE_IDS)
+
+        assert actual == expected
+        assert len(actual) == len(_BATCH_EQUIVALENCE_IDS)
+        # The API-layer normalizer used by the default list_ids path agrees too.
+        assert actual == [api_normalize_uci(value) for value in _BATCH_EQUIVALENCE_IDS]
+
+    def test_accepts_any_iterable_and_empty_input(self):
+        assert normalize_uci_batch([]) == []
+        assert normalize_uci_batch(iter(_BATCH_EQUIVALENCE_IDS)) == [
+            common_normalize_uci(value) for value in _BATCH_EQUIVALENCE_IDS
+        ]
+
+    def test_repeated_ips_are_normalized_once_per_call(self, monkeypatch):
+        calls: list[str] = []
+        real = parser_module._normalize_ip
+
+        def counting(value: str) -> str:
+            calls.append(value)
+            return real(value)
+
+        monkeypatch.setattr(parser_module, "_normalize_ip", counting)
+        rows = [_uci_with_ips(f"10.0.0.{n % 10}", f"2001:0db8::{n % 5:x}") for n in range(1000)]
+
+        batch = normalize_uci_batch(rows)
+        batch_calls = len(calls)
+        calls.clear()
+        baseline = [common_normalize_uci(value) for value in rows]
+        baseline_calls = len(calls)
+
+        assert batch == baseline
+        assert baseline_calls == 2 * len(rows)
+        assert batch_calls == 10 + 5
+
+    def test_cache_is_not_shared_across_calls(self, monkeypatch):
+        calls: list[str] = []
+        real = parser_module._normalize_ip
+
+        def counting(value: str) -> str:
+            calls.append(value)
+            return real(value)
+
+        monkeypatch.setattr(parser_module, "_normalize_ip", counting)
+        rows = [_uci_with_ips("192.0.2.1", "192.0.2.2")] * 3
+
+        normalize_uci_batch(rows)
+        normalize_uci_batch(rows)
+
+        assert calls == ["192.0.2.1", "192.0.2.2", "192.0.2.1", "192.0.2.2"]
+
+    def test_cache_is_bounded_and_results_remain_exact(self, monkeypatch):
+        calls: list[str] = []
+        real = parser_module._normalize_ip
+
+        def counting(value: str) -> str:
+            calls.append(value)
+            return real(value)
+
+        distinct = parser_module._BATCH_IP_CACHE_SIZE + 904
+        rows = [_uci_with_ips(f"2001:0db8::{n:x}", "192.0.2.2") for n in range(distinct)] * 2
+        # Baseline is generated before the spy is installed so it is not counted.
+        baseline = [common_normalize_uci(value) for value in rows]
+
+        monkeypatch.setattr(parser_module, "_normalize_ip", counting)
+
+        batch = normalize_uci_batch(rows)
+
+        assert parser_module._BATCH_IP_CACHE_SIZE == 4096
+        assert batch == baseline
+        # A cyclic pass over more distinct keys than maxsize cannot hit an LRU cache.
+        src_calls = [value for value in calls if value.startswith("2001:")]
+        assert len(src_calls) == 2 * distinct
+        assert calls.count("192.0.2.2") == 1
+
+
+@pytest.mark.unit
+class TestListIdsRequestLocalIpCache:
+    """Explicit list_ids option: opt-in only, same output, default path unchanged."""
+
+    _START = datetime(2026, 5, 5, 0, 0, 0)
+    _STOP = datetime(2026, 5, 12, 0, 0, 0)
+
+    def _service(self, ids: list[str]) -> TimeseriesService:
+        return TimeseriesService(_StubInfluxRepo(ids), _StubSettings())  # type: ignore[arg-type]
+
+    def test_default_path_does_not_use_batch_normalizer(self, monkeypatch):
+        def forbidden(_ids):
+            raise AssertionError("batch normalizer must be opt-in")
+
+        monkeypatch.setattr(timeseries_service_module, "normalize_uci_batch", forbidden)
+
+        result = self._service(list(_BATCH_EQUIVALENCE_IDS)).list_ids(self._START, self._STOP)
+
+        assert result == [api_normalize_uci(value) for value in _BATCH_EQUIVALENCE_IDS]
+
+    def test_option_uses_batch_normalizer_once_with_identical_result(self, monkeypatch):
+        seen: list[list[str]] = []
+        real = timeseries_service_module.normalize_uci_batch
+
+        def spy(ids):
+            seen.append(list(ids))
+            return real(ids)
+
+        monkeypatch.setattr(timeseries_service_module, "normalize_uci_batch", spy)
+        ids = list(_BATCH_EQUIVALENCE_IDS)
+        default = self._service(list(ids)).list_ids(self._START, self._STOP)
+
+        optioned = self._service(list(ids)).list_ids(self._START, self._STOP, request_local_ip_cache=True)
+
+        assert seen == [ids]
+        assert optioned == default
+
+    def test_option_preserves_raw_read_arguments(self):
+        service = self._service(list(_BATCH_EQUIVALENCE_IDS))
+
+        service.list_ids(self._START, self._STOP, nonzero=True, fields=["packet_count"], request_local_ip_cache=True)
+
+        call = service._repo.calls[0]  # type: ignore[attr-defined]
+        assert call["nonzero"] is True
+        assert call["fields"] == ["packet_count"]
 
 
 @pytest.mark.unit

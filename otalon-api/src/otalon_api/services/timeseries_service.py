@@ -12,6 +12,7 @@ from typing import Any, Optional, cast
 import numpy as np
 import pandas as pd
 from loguru import logger
+from otalon_common.uci.parser import normalize_uci_batch
 
 from otalon_api.domain.time import time_policy
 from otalon_api.domain.topology.uci import base_key_without_ports, normalize_uci, parse_uci
@@ -134,6 +135,7 @@ class TimeseriesService:
         fields: list[str] | None = None,
         group_wildcards: bool = False,
         aggregation_service: NetcapAggregationService | None = None,
+        request_local_ip_cache: bool = False,
     ) -> list[str] | list[dict[str, Any]]:
         """List UCI identifiers available in a time range.
 
@@ -147,6 +149,10 @@ class TimeseriesService:
                 return wildcard patterns instead of individual UCIs.
             aggregation_service: Required when *group_wildcards* is
                 ``True``.  Provides the grouping logic.
+            request_local_ip_cache: When ``True``, normalize the IDs with the
+                batch normalizer, which memoizes IP normalization in a bounded
+                cache local to this call.  Results are identical to the default
+                per-ID ``normalize_uci`` path; the default is unchanged.
 
         Returns:
             A sorted list of distinct UCI strings when
@@ -154,7 +160,10 @@ class TimeseriesService:
         with grouping metadata and ``rule_trained``.
         """
         ids, start_str, stop_str = self._list_ids_raw(start, stop, nonzero=nonzero, fields=fields)
-        ids = [normalize_uci(uid) for uid in ids]
+        if request_local_ip_cache:
+            ids = normalize_uci_batch(ids)
+        else:
+            ids = [normalize_uci(uid) for uid in ids]
 
         if not group_wildcards or aggregation_service is None:
             return ids

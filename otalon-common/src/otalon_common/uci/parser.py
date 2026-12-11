@@ -1,6 +1,8 @@
 """UCI parsing with split limit for safe IPv6 and protocol stack handling."""
 
 import ipaddress
+from collections.abc import Iterable
+from functools import lru_cache
 from typing import NamedTuple
 
 from otalon_common.uci.constants import UCI_FIELDS, UCI_SEGMENT_COUNT
@@ -65,6 +67,38 @@ def normalize_uci(uci: str) -> str:
     dst_ip = _normalize_ip(parts.dst_ip)
     normalized = parts._replace(src_ip=src_ip, dst_ip=dst_ip)
     return "/".join(normalized)
+
+
+_BATCH_IP_CACHE_SIZE = 4096
+
+
+def normalize_uci_batch(ucis: Iterable[str]) -> list[str]:
+    """Normalize many UCI strings exactly like ``normalize_uci``, reusing IP results.
+
+    Output order, duplicates, padding of short UCIs, protocol slashes and malformed
+    addresses are identical to ``[normalize_uci(u) for u in ucis]``. The only
+    difference is that ``_normalize_ip`` results are memoized in a bounded
+    (``maxsize=4096``) LRU cache that is created for this call and discarded on
+    return, so nothing is ever shared across calls or requests.
+
+    Args:
+        ucis: UCI strings to normalize.
+
+    Returns:
+        A list of normalized UCI strings in input order.
+    """
+    cached_ip = lru_cache(maxsize=_BATCH_IP_CACHE_SIZE)(_normalize_ip)
+    result: list[str] = []
+    append = result.append
+    for uci in ucis:
+        parts = uci.split("/", 8)
+        missing = UCI_SEGMENT_COUNT - len(parts)
+        if missing > 0:
+            parts.extend([""] * missing)
+        parts[4] = cached_ip(parts[4])
+        parts[5] = cached_ip(parts[5])
+        append("/".join(parts))
+    return result
 
 
 def _normalize_ip(ip_str: str) -> str:

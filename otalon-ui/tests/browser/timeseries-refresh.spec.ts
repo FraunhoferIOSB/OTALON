@@ -203,6 +203,94 @@ async function isFocused(refs: RefsHandle): Promise<boolean> {
   return refs.evaluate((r) => document.activeElement === r.button)
 }
 
+type AlarmEvidence = {
+  seriesId: string | null
+  total: number
+  offset: number
+  groupIds: string[]
+  badgeFeatures: string[]
+  badgeState: string | null
+  loading: boolean
+  error: string | null
+}
+
+/**
+ * Reads the retained selector alarm-page evidence (the data the evidence items and the heading
+ * badge consume) from the page's own Pinia store for the given selected series. Returns null
+ * while no alarm page has been stored for that selection.
+ */
+async function readAlarmEvidence(page: Page, seriesId: string): Promise<AlarmEvidence | null> {
+  return page.evaluate((expectedSeriesId) => {
+    type Store = Record<string, unknown>
+    type Page = {
+      total: number
+      offset: number
+      items: Array<{ group_id: string }>
+      badge?: { features?: string[]; state?: string | null }
+    }
+    const root = document.querySelector('#__nuxt') as
+      | (Element & { __vue_app__?: { config: { globalProperties: { $pinia?: { _s: Map<string, Store> } } } } })
+      | null
+    const pinia = root?.__vue_app__?.config.globalProperties.$pinia
+    if (!pinia) throw new Error('prerequisite: Pinia is not reachable from the mounted app')
+    for (const store of pinia._s.values()) {
+      if (!('selectorAlarmPage' in store) || store.selectorSelectedSeriesId !== expectedSeriesId) continue
+      const alarmPage = store.selectorAlarmPage as Page | null
+      if (!alarmPage) return null
+      const error = store.selectorAlarmPageError
+      return {
+        seriesId: store.selectorSelectedSeriesId as string | null,
+        total: alarmPage.total,
+        offset: alarmPage.offset,
+        groupIds: alarmPage.items.map((item) => item.group_id),
+        badgeFeatures: alarmPage.badge?.features ?? [],
+        badgeState: alarmPage.badge?.state ?? null,
+        loading: store.selectorAlarmPageLoading === true,
+        error: error ? String(error) : null,
+      }
+    }
+    return null
+  }, seriesId)
+}
+
+/**
+ * Proves a successful alarm-page read for the selected series was retained by the store that the
+ * evidence consumers use (selection current, no error, not loading, expected group and badge).
+ */
+async function expectRetainedEvidence(
+  page: Page,
+  seriesId: string,
+  fixture: TimeseriesPageFixture,
+  expected: { groupId: string; total: number; badgeState: string },
+  label: string,
+): Promise<void> {
+  await expect
+    .poll(async () => readAlarmEvidence(page, seriesId), {
+      message: `${label}: retained alarm evidence for the selected series was not stored`,
+    })
+    .toMatchObject({
+      seriesId,
+      total: expected.total,
+      offset: 0,
+      groupIds: [expected.groupId],
+      badgeFeatures: [fixture.feature],
+      badgeState: expected.badgeState,
+      loading: false,
+      error: null,
+    })
+}
+
+/** The removed alarm count / Previous / Next strip must not exist, while the Alarm Filter remains. */
+async function assertNoAlarmStrip(page: Page, label: string): Promise<void> {
+  await expect(page.getByText(/^\s*\d+\s+alarms?\s*$/), `${label}: alarm count text rendered`).toHaveCount(0)
+  await expect(page.getByText('Previous alarms'), `${label}: Previous alarms label rendered`).toHaveCount(0)
+  await expect(page.getByText('Next alarms'), `${label}: Next alarms label rendered`).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Previous alarms' }), `${label}: Previous alarms button`).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Next alarms' }), `${label}: Next alarms button`).toHaveCount(0)
+  await expect(page.getByText('Alarm Filter', { exact: true }), `${label}: Alarm Filter was removed`).toBeVisible()
+  await expect(page.locator('.time-toolbar'), `${label}: time toolbar missing`).toBeVisible()
+}
+
 async function waitForChartChange(refs: RefsHandle, previous: ChartData, label: string): Promise<ChartData> {
   await expect
     .poll(async () => (await readChart(refs)).signature, {
@@ -386,12 +474,19 @@ for (const fixture of pages) {
     await waitForRenderedChart(page, fixture)
     await ensureLive(page)
 
-    const oldAlarmCount = page.getByText('102 alarms', { exact: true })
-    const nextAlarms = page.getByRole('button', { name: 'Next alarms' })
-    await expect(oldAlarmCount, 'W1 alarm evidence was not rendered before polling').toBeVisible()
-    await expect(nextAlarms).toBeEnabled()
+    // Preconditions: the alarm-page response was served and retained for the usable selection,
+    // so the absence checks below cannot pass merely because no strip would have rendered.
+    const selectedSeriesId = fixtureSeriesId(fixture.seriesKey, 0)
     const firstAlarmWindow = controller.alarmPageRequests[0]
     expect(firstAlarmWindow, 'W1 alarm page was not requested').toBeDefined()
+    await expectRetainedEvidence(
+      page,
+      selectedSeriesId,
+      fixture,
+      { groupId: 'fixture-w1', total: 102, badgeState: 'normal' },
+      'W1',
+    )
+    await assertNoAlarmStrip(page, 'W1 before ticks')
 
     const refs = await captureRefs(page, fixture)
     const chartBefore = await readChart(refs)
@@ -408,12 +503,18 @@ for (const fixture of pages) {
     const chartDuringPendingEvidence = await waitForChartChange(refs, chartBefore, 'W2 chart while alarms are pending')
     expect(chartDuringPendingEvidence.length, 'W2 Value series data is empty').toBeGreaterThan(0)
 
-    // This plain-DOM assertion is intentionally RED when W1's retained count is still shown as current.
-    await expect(oldAlarmCount, 'stale W1 alarm count remained visible while W2 evidence was pending').toHaveCount(0)
-    await expect(nextAlarms, 'obsolete alarm pager remained rendered while W2 evidence was pending').toHaveCount(0)
+    // The alarm strip must stay absent while W2 evidence is pending (W1 evidence may be retained).
+    await assertNoAlarmStrip(page, 'W2 pending')
 
     controller.releaseHeldAlarmPage()
-    await expect(page.getByText('207 alarms', { exact: true }), 'W2 alarm count was not rendered').toBeVisible()
+    await expectRetainedEvidence(
+      page,
+      selectedSeriesId,
+      fixture,
+      { groupId: 'fixture-w2', total: 207, badgeState: 'anomaly' },
+      'W2',
+    )
+    await assertNoAlarmStrip(page, 'W2 after successful tick')
     await assertIdentity(page, fixture, refs, 'W2 alarm recovery')
     expect(controller.rejectedRequests, 'rejected non-loopback or mutating requests').toEqual([])
     expect(controller.unhandledRequests, 'requests without an explicit fixture').toEqual([])

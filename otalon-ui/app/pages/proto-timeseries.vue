@@ -85,11 +85,6 @@
                 :rhythm-anomaly="selectedAlarmRhythmAnomaly"
                 @reveal-feature="revealFeature"
               />
-              <div v-if="protoSourcesStore.selectorAlarmPage" class="row items-center q-gutter-xs q-px-sm">
-                <span class="text-caption text-muted">{{ protoSourcesStore.selectorAlarmPage.total }} alarms</span>
-                <q-btn flat dense label="Previous alarms" :disable="protoSourcesStore.selectorAlarmPage.offset <= 0 || protoSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(Math.max(0, protoSourcesStore.selectorAlarmPage!.offset - protoSourcesStore.selectorAlarmPage!.limit))" />
-                <q-btn flat dense label="Next alarms" :disable="!protoSourcesStore.selectorAlarmPage.has_more || protoSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(protoSourcesStore.selectorAlarmPage!.offset + protoSourcesStore.selectorAlarmPage!.limit)" />
-              </div>
               <ConnectionRhythmLane
                 v-if="frequencySeriesId && displaySettings.featureToggles?.rhythmVisible"
                 :selected-uci="frequencySeriesId"
@@ -424,10 +419,6 @@ async function updateAlarmScope(): Promise<void> {
 
 function onSelectorQuery(query: { q: string }): void {
   void protoSourcesStore.setSelectorQuery(query)
-}
-
-function loadAlarmPage(offset: number): void {
-  void protoSourcesStore.loadSelectorAlarmPage(offset, protoSourcesStore.selectorAlarmPage?.limit ?? 100)
 }
 
 function onPageRequest(request: { offset: number; limit: number; sortBy?: string; descending?: boolean }): void {

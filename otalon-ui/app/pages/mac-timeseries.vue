@@ -85,11 +85,6 @@
                 :rhythm-anomaly="selectedAlarmRhythmAnomaly"
                 @reveal-feature="revealFeature"
               />
-              <div v-if="macSourcesStore.selectorAlarmPage" class="row items-center q-gutter-xs q-px-sm">
-                <span class="text-caption text-muted">{{ macSourcesStore.selectorAlarmPage.total }} alarms</span>
-                <q-btn flat dense label="Previous alarms" :disable="macSourcesStore.selectorAlarmPage.offset <= 0 || macSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(Math.max(0, macSourcesStore.selectorAlarmPage!.offset - macSourcesStore.selectorAlarmPage!.limit))" />
-                <q-btn flat dense label="Next alarms" :disable="!macSourcesStore.selectorAlarmPage.has_more || macSourcesStore.selectorAlarmPageLoading" @click="loadAlarmPage(macSourcesStore.selectorAlarmPage!.offset + macSourcesStore.selectorAlarmPage!.limit)" />
-              </div>
               <ConnectionRhythmLane
                 v-if="macSourcesStore.selectorSelectedSeriesId && displaySettings.featureToggles?.rhythmVisible"
                 :selected-uci="macSourcesStore.selectorSelectedSeriesId"
@@ -403,10 +398,6 @@ async function updateAlarmScope(): Promise<void> {
 
 function onSelectorQuery(query: { q: string }): void {
   void macSourcesStore.setSelectorQuery(query)
-}
-
-function loadAlarmPage(offset: number): void {
-  void macSourcesStore.loadSelectorAlarmPage(offset, macSourcesStore.selectorAlarmPage?.limit ?? 100)
 }
 
 function onPageRequest(request: { offset: number; limit: number; sortBy?: string; descending?: boolean }): void {

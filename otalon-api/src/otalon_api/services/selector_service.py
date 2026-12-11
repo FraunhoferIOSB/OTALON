@@ -416,6 +416,7 @@ class ConnectionSelectorPopulation:
             nonzero=request.nonzero,
             fields=list(request.fields),
             group_wildcards=False,
+            request_local_ip_cache=True,
         )
         return [str(i) for i in ids]
 
